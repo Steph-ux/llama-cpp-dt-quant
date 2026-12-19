@@ -905,7 +905,7 @@ def run_gptq_export(args) -> None:
     print(f"[{tag}] Target {tag} projections: {target_submodules}")
 
     print(f"[{tag}] Loading tokenizer & {args.nsamples}x{args.seqlen} calibration samples...")
-    tokenizer = AutoTokenizer.from_pretrained(args.hf_model, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(args.hf_model, trust_remote_code=args.trust_remote_code)
     cal_samples = load_calibration_tokens(tokenizer, args.nsamples, args.seqlen, args.wiki_file)
 
     import json
@@ -959,9 +959,9 @@ def run_gptq_export(args) -> None:
 
     if streaming:
         print(f"[{tag}] Streaming HF model {args.hf_model} layer-by-layer from safetensors ({len(weight_map)} tensors)...")
-        config = AutoConfig.from_pretrained(model_dir, trust_remote_code=True)
+        config = AutoConfig.from_pretrained(model_dir, trust_remote_code=args.trust_remote_code)
         with torch.device("meta"):
-            model = AutoModelForCausalLM.from_config(config, trust_remote_code=True)
+            model = AutoModelForCausalLM.from_config(config, trust_remote_code=args.trust_remote_code)
         if hasattr(model.model, "rotary_emb"):
             rot_cls = type(model.model.rotary_emb)
             try:
@@ -974,7 +974,7 @@ def run_gptq_export(args) -> None:
             model_dir,
             dtype=dtype,
             low_cpu_mem_usage=True,
-            trust_remote_code=True,
+            trust_remote_code=args.trust_remote_code,
         )
 
     model.eval()
@@ -1171,6 +1171,7 @@ def main():
     parser.add_argument("--wiki-file", type=str, default=None, help="Optional local WikiText-2 text file")
     parser.add_argument("--quantize-down", action="store_true", help="Also quantize ffn_down (default: keep base Q4_K)")
     parser.add_argument("--quantize-v", action="store_true", help="Also quantize attn_v (default: keep base Q6_K)")
+    parser.add_argument("--trust-remote-code", action="store_true", help="Allow HuggingFace custom model code execution (default: False)")
     args = parser.parse_args()
     run_gptq_export(args)
 
