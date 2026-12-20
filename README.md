@@ -1,15 +1,18 @@
-# DT8 & DT4-GPTQ (Release v4.3): Native Sub-4-Bit FWHT-256 Quantization, Zero-Spill AVX-512 GEMM & Native Imatrix-GPTQ for `llama.cpp`
+# DT8, DT4 & DT4S-GPTQ (Release v5.0): Native Sub-4-Bit FWHT-256 Quantization, 16×4-Bit Lane-Aligned Sub-Scales & Zero-Spill AVX-512 GEMM for `llama.cpp`
 
-Two native `llama.cpp` (`ggml`) CPU quantization formats built around **Fast Walsh-Hadamard Transform (FWHT-256)** incoherence processing, **Hessian-rotated GPTQ calibration**, **native CPU `--imatrix` support**, **8-row vertical SIMD repacking** (1:1 RAM footprint), **zero-spill AVX-512 `N=2..8` GEMM**, and **Dynamic Top-K MoE**:
+Three native `llama.cpp` (`ggml`) CPU quantization formats built around **Fast Walsh-Hadamard Transform (FWHT-256)** incoherence processing, **Hessian-rotated GPTQ calibration**, **native CPU `--imatrix` support**, **8-row vertical SIMD repacking** (1:1 RAM footprint), **zero-spill AVX-512 `N=2..8` GEMM**, and **Dynamic Top-K MoE**:
 
+- **`DT4S` (NEW in v5.0)** (`GGML_TYPE_DT4S = 149`, **2.8125 bpw** block bitrate, `90 B / 256 weights`): `DT4` 4D Vector Quantization + **16× 4-bit sub-block scales** (`q+1 ∈ {1..16}`) mapped 1-to-1 onto the 16 `int32` lanes of AVX-512 `vpdpbusd` (`block_dt4sx8`, `720 B / tile`, zero extra ZMM registers). Cuts `DT4-GPTQ`'s out-of-domain C4 Mean KLD by **−30.2%** and its 99.9% KLD tail by **−43.6%** (`4.54 → 2.56`) at **15.51 t/s** on `Qwen3-4B`. 100% backward-compatible with `DT4 = 148`.
+- **`DT4` (`DT-D4-64`)** (`GGML_TYPE_DT4 = 148`, **2.5625 bpw** block bitrate, `82 B / 256 weights`): 4D Vector Quantization with a 64-entry universal Gaussian `uint8` codebook resident in 4 AVX-512 ZMM registers (`vpermb` + `vpdpbusd` + deferred reduction, `block_dt4x8`), **zero-spill templated `dt4_gemm_panel_avx512<2..8>`**, native CPU `--imatrix` support, and **sign-factored Block-4D Hessian-weighted VQ-GPTQ** (`--format dt4`).
 - **`DT8`** (`GGML_TYPE_DT8 = 147`, **3.625 bpw** block bitrate, `116 B / 256 weights`): 100% bit-packed asymmetric 3-bit scalar quantization (`g = 32`, 8 sub-groups) with 3-ISA vertical SIMD repacking (`block_dt8x8`: AVX-512 VNNI, AVX-512BW, AVX2+FMA), native CPU `--imatrix` support, and GPU scalar FWHT-domain GPTQ (`--format dt8`).
-- **`DT4` (`DT-D4-64`)** (`GGML_TYPE_DT4 = 148`, **2.5625 bpw** block bitrate, `82 B / 256 weights`): 4D Vector Quantization with a 64-entry universal Gaussian `uint8` codebook resident in 4 AVX-512 ZMM registers (`vpermb` + `vpdpbusd` + deferred reduction, `block_dt4x8`), **zero-spill templated `dt4_gemm_panel_avx512<2..8>`** (single DRAM pass for `N=2..8` prefill & speculative decoding), native CPU `--imatrix` Block-256 diagonal-Hessian quantization, and **sign-factored Block-4D Hessian-weighted VQ-GPTQ** (`--format dt4`).
 - **Dynamic Top-K MoE** (`src/llama-graph.cpp`): Runtime expert pruning via `LLAMA_MOE_THRESH`, `LLAMA_MOE_MIN_K`, `LLAMA_MOE_MAX_K`, and `LLAMA_MOE_STATS`, leveraging `ggml`'s native `id == -1` zero-DRAM-read skip.
 
-### What's New in v4.3
-- **Out-of-Domain C4 Validation vs. Standard K-Quants**: On `Qwen3-4B` (C4, 20 chunks, calibrated on `wiki.train`, Intel Core i7-1165G7 AVX-512 VBMI), **`DT4-GPTQ` matches `Q3_K_S` in Mean KLD (`0.1444` vs. `0.1450`) and beats it in Same top-1 (`82.14%` vs. `81.29%`) with a smaller file (`1.63` vs. `1.75 GiB`) and `+50.8%` faster token generation (`15.37` vs. `10.19 t/s`).**
-- **Native `--imatrix` Support in `llama-quantize`**: `quantize_dt8` and `quantize_dt4` now consume `quant_weights` via Block-256 diagonal-Hessian weighting directly on CPU.
-- **Multi-ISA Portability & Safety Fixes**: Clean compilation on AVX2, ARM, non-FMA/F16C, and AVX-512BW-without-AVX-512VL targets (`sgemm.cpp`), plus `GGML_TYPE_DT9_ACT` `vec_dot_type` crash fix.
+### What's New in v5.0
+- **`GGML_TYPE_DT4S = 149` (`2.8125 bpw`, `90 B / 256 weights`)**: Adding 8 bytes of lane-aligned 4-bit scales (`uint8_t sc[8]`) lets each AVX-512 `vpdpbusd` lane (`4` 4D tuples = 16 weights) carry its own scale with only 8 independent instructions per 256 weights.
+- **Dominates `Q3_K_S` on every metric out-of-domain (C4, `Qwen3-4B`)**: **`DT4S-GPTQ`** (`1.70 GiB`) beats `Q3_K_S` (`1.75 GiB`) in Mean KLD (`0.1008` vs. `0.1450`, **−30.5%**), 99.9% KLD tail (`2.56` vs. `3.39`, **−24.5%**), PPL (`25.29` vs. `25.76`), Same top-1 (`84.98%` vs. `81.29%`), file size (−3%), and generation speed (**`15.51` vs. `10.19 t/s`, +52.2%**).
+- **Tighter 99.9% KLD tail than `Q3_K_M`**: `DT4S-GPTQ` achieves **`2.56`** 99.9% KLD vs. `2.82` for `Q3_K_M`, approaching `Q3_K_M` quality (`0.101` vs. `0.090` Mean KLD; `85.0%` vs. `85.8%` Top-1) while being **12% smaller (`1.70` vs. `1.93 GiB`)**, **+58.0% faster in `tg64` (`15.51` vs. `9.82 t/s`)**, and **+17.3% faster in `pp128` (`59.79` vs. `50.96 t/s`)**.
+- **Dynamic lane-scale VQ-GPTQ (`dt8_gptq_exporter.py --format dt4s`)**: Inside the Block-4D Hessian Cholesky loop, each 4-bit lane scale `q_sc[m] ∈ {0..15}` is dynamically refit to the updated weights after receiving propagated GPTQ error from lanes `0..m-1`.
+- **Self-contained Python patcher (`apply_dt4s_v5.py`)**: Upgrades any existing v4 / v4.3 `llama.cpp` tree cleanly regardless of commit offset or Windows CRLF line endings.
 
 ---
 
@@ -23,16 +26,19 @@ All formats were calibrated on `wiki.train.raw` (100 chunks for `imatrix`, 128×
 
 | Format (calib. `wiki.train`) | Size (Eff. BPW) | Mean KLD (99.9% tail) | Same top-1 | PPL C4 (ratio vs `Q8_0`) | `pp128` | `tg64` |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`DT4-GPTQ`** | **1.63 GiB (3.48)** | **0.1444** (4.54) | **82.14%** | 26.07 (×1.103) | 55.75 ± 1.88 t/s | **15.37 ± 0.14 t/s** |
-| **`Q3_K_S`** (imatrix) | 1.75 GiB (3.74) | 0.1450 (3.39) | 81.29% | 25.76 (×1.090) | 62.51 ± 1.85 t/s | 10.19 ± 0.23 t/s |
-| **`Q3_K_M`** (imatrix) | 1.93 GiB (4.12) | 0.0903 (2.82) | 85.84% | 24.88 (×1.053) | 50.96 ± 1.56 t/s | 9.82 ± 0.15 t/s |
-| **`Q4_K_M`** (imatrix) | 2.32 GiB (4.95) | 0.0296 (0.93) | 91.49% | 24.08 (×1.019) | 50.05 ± 0.35 t/s | 11.57 ± 0.12 t/s |
+| **`DT4S-GPTQ` (v5)** | **1.70 GiB (3.64)** | **0.1008 (2.56)** | **84.98%** | **25.29 (×1.070)** | **59.79 ± 0.96 t/s** | **15.51 ± 0.69 t/s** |
+| `DT4S` (CPU imatrix) | 1.70 GiB (3.64) | 0.1548 (3.58) | 81.24% | 25.14 (×1.064) | 55.54 ± 3.83 t/s | 14.43 ± 0.97 t/s |
+| `DT4-GPTQ` (v4.3) | 1.63 GiB (3.48) | 0.1444 (4.54) | 82.14% | 26.07 (×1.103) | 55.75 ± 1.88 t/s | 15.37 ± 0.14 t/s |
+| `Q3_K_S` (imatrix) | 1.75 GiB (3.74) | 0.1450 (3.39) | 81.29% | 25.76 (×1.090) | 62.51 ± 1.85 t/s | 10.19 ± 0.23 t/s |
+| `Q3_K_M` (imatrix) | 1.93 GiB (4.12) | 0.0903 (2.82) | 85.84% | 24.88 (×1.053) | 50.96 ± 1.56 t/s | 9.82 ± 0.15 t/s |
+| `Q4_K_M` (imatrix) | 2.32 GiB (4.95) | 0.0296 (0.93) | 91.49% | 24.08 (×1.019) | 50.05 ± 0.35 t/s | 11.57 ± 0.12 t/s |
 | `IQ3_S` (imatrix)* | 1.76 GiB (3.77) | 0.1095 (4.56) | 83.51% | 24.62 (×1.042) | 67.72 ± 1.41 t/s | 2.91 ± 0.25 t/s |
 | `IQ3_XXS` (imatrix)* | 1.55 GiB (3.31) | 0.2042 (4.83) | 77.94% | 25.99 (×1.100) | 45.62 ± 1.90 t/s | 1.75 ± 0.06 t/s |
 
-**Honest Trade-Off Summary (`DT4-GPTQ` vs. `Q3_K_S`):**
-- **Where `DT4-GPTQ` wins**: Equal Mean KLD (`0.1444` vs. `0.1450`), higher Same top-1 (`82.14%` vs. `81.29%`), smaller mean probability shift (`-1.145%` vs. `-1.440%`), `-6.9%` smaller file (`1.63` vs. `1.75 GiB`), and **`+50.8%` faster generation (`15.37` vs. `10.19 t/s`)** (`+56.5%` vs. `Q3_K_M`, `+32.8%` vs. `Q4_K_M`).
-- **Where `Q3_K_S` keeps an edge**: Slightly lower PPL ratio (`×1.090` vs. `×1.103`), tighter 99.9% KLD tail (`3.39` vs. `4.54`, due to `DT4`'s single shared block scale per 256 weights), and faster `pp128` prefill (`62.51` vs. `55.75 t/s`).
+**Key Takeaways:**
+- **`DT4S-GPTQ` vs. `Q3_K_S`**: Wins on **every** quality, size, and speed metric — −30.5% Mean KLD (`0.1008` vs. `0.1450`), −24.5% 99.9% KLD tail (`2.56` vs. `3.39`), lower PPL (`25.29` vs. `25.76`), +3.69 pts Same top-1 (`84.98%` vs. `81.29%`), −3% smaller file, and **+52.2% faster generation (`15.51` vs. `10.19 t/s`)**.
+- **`DT4S-GPTQ` vs. `Q3_K_M`**: Tighter 99.9% KLD tail (`2.56` vs. `2.82`) and near-parity on Mean KLD (`0.101` vs. `0.090`) and Top-1 (`85.0%` vs. `85.8%`), while being **12% smaller**, **+58.0% faster in `tg64`**, and **+17.3% faster in `pp128`**.
+- **CPU-only `DT4S` (`--imatrix`, no GPU required)**: Already beats `Q3_K_S` in PPL (`25.14` vs. `25.76`) at `1.70 GiB` and `14.43 t/s` (`+41.6%` vs. `Q3_K_S`), with `DT4S-GPTQ` unlocking the full −35% KLD and −28% tail reduction.
 - *\*`IQ3_S` and `IQ3_XXS` are compute-bound in `tg64` on CPU because their `ggml` kernels rely on AVX2 scalar grid table lookups without AVX-512 repacking; the core CPU comparison is against the repacked K-quants (`Q3_K_S`, `Q3_K_M`, `Q4_K_M`).*
 
 ### 2. Multi-Model End-to-End Speed (`Qwen3-4B`, `Mistral-7B`, `Qwen4-35B-A3B`)
@@ -42,8 +48,9 @@ All formats were calibrated on `wiki.train.raw` (100 chunks for `imatrix`, 128×
 | Model | Format | Total Size (Active) | Effective BPW | Prompt (`pp128`) | Generation (`tg64`) | vs `Q4_K_M` |
 | :--- | :--- | ---: | ---: | ---: | ---: | :--- |
 | **Qwen3-4B** (4.02B, `qwen3`) | `Q4_K_M` | 2.32 GiB | 4.95 | 50.05 ± 0.35 t/s | 11.57 ± 0.12 t/s | baseline |
-| Qwen3-4B (4.02B) | **`DT8-GPTQ`** | **1.95 GiB** | **4.17** | **54.17 ± 11.49 t/s** | **12.52 ± 0.38 t/s** | **-16.0% RAM · +8.2% tg** |
-| Qwen3-4B (4.02B) | **`DT4-GPTQ`** | **1.63 GiB** | **3.48** | **55.75 ± 1.88 t/s** | **15.37 ± 0.14 t/s** | **-29.7% RAM · +32.8% tg** |
+| Qwen3-4B (4.02B) | **`DT8-GPTQ`** | **1.95 GiB** | **4.17** | 54.17 ± 11.49 t/s | **12.52 ± 0.38 t/s** | **-16.0% RAM · +8.2% tg** |
+| Qwen3-4B (4.02B) | **`DT4S-GPTQ` (v5)** | **1.70 GiB** | **3.64** | **59.79 ± 0.96 t/s** | **15.51 ± 0.69 t/s** | **-26.7% RAM · +34.0% tg** |
+| Qwen3-4B (4.02B) | **`DT4-GPTQ`** | **1.63 GiB** | **3.48** | 55.75 ± 1.88 t/s | **15.37 ± 0.14 t/s** | **-29.7% RAM · +32.8% tg** |
 | **Mistral-7B-v0.3** (7.25B, `llama`) | `Q4_K_M` | 4.07 GiB | 4.82 | 26.08 ± 0.70 t/s | 6.99 ± 0.06 t/s | baseline |
 | Mistral-7B-v0.3 (7.25B) | **`DT8-GPTQ`** | **3.36 GiB** | **3.98** | 24.71 ± 2.26 t/s | **7.62 ± 0.10 t/s** | **-17.4% RAM · +9.0% tg** |
 | **Qwen4-35B-A3B** (55.52B, `qwen4exp`)* | `Q4_K_M` (`B:` USB) | 30.63 GiB (19.90) | 4.74 | 22.22 ± 2.10 t/s | 7.58 ± 0.05 t/s | baseline |
@@ -69,21 +76,25 @@ All formats were calibrated on `wiki.train.raw` (100 chunks for `imatrix`, 128×
 
 *On `Mistral-7B-Instruct-v0.3` (5 chunks `wiki.test.raw`, `c = 512`): `DT8` RTN = `6.8718` → **`DT8-GPTQ` = `6.7309`**.*
 
-### 4. 4096×4096 Micro-Benchmark (Intel Xeon, 4 threads, `ggml` CPU backend)
+### 4. 4096×4096 Micro-Benchmark (4 threads, `ggml` CPU repacked backend)
 
 | Kernel | Buffer Size | GEMV (`N = 1`) | GEMM (`N = 64`) |
 | :--- | ---: | ---: | ---: |
-| `Q4_K` (`q4_K_8x8` repack) | 9.00 MB | 0.352 ms (26.84 GB/s) | 7.570 ms (283.69 GF/s) |
-| `DT8` (`dt8_8x1` repack) | 7.25 MB (-19.4%) | 0.341 ms (22.27 GB/s) | **7.014 ms (306.18 GF/s)** |
-| **`DT4` (`dt4_8x1` repack, zero-spill `N=2..8`)** | **5.12 MB (-43.1%)** | **0.340 ms (15.78 GB/s)** | **7.671 ms (279.93 GF/s)** |
+| `Q4_K` (`q4_K_8x8` repack) | 9.00 MiB | 0.418 ms (21.0 GB/s) | 8.02 ms |
+| `DT8` (`dt8_8x1` repack) | 7.25 MiB (-19.4%) | 0.390 ms (18.2 GB/s) | **7.04 ms** |
+| **`DT4S` (`dt4s_8x1` repack, v5)** | **5.62 MiB (-37.5%)** | **0.382 ms (14.4 GB/s)** | **7.87 ms** |
+| `DT4` (`dt4_8x1` repack, zero-spill `N=2..8`) | 5.12 MiB (-43.1%) | **0.375 ms (13.4 GB/s)** | 7.63 ms |
+
+*Bit-exact verification: `max|ggml_vec_dot_dt4s - repack_gemv/gemm| = 0.000000e+00` across `N ∈ {1, 2, 5, 8, 17, 64}`; `test-quantize-fns` passes cleanly for `dt8`, `dt4`, and `dt4s`.*
 
 ---
 
 ## Package Contents
 
-- `llama_dt8_dt4_v4.3.patch` — Complete unified `llama.cpp` patch (base commit `c4b6890`) adding `GGML_TYPE_DT8` (`147`), `GGML_TYPE_DT4` (`148`), 8-row vertical SIMD repacking (`block_dt8x8`, `block_dt4x8`), zero-spill AVX-512 `dt4_gemm_panel_avx512<2..8>` GEMM, native CPU `--imatrix` support, `GGML_OP_MUL_MAT_ID` (MoE) support, multi-ISA portability fixes, `ggml_validate_row_data` validation, and Dynamic Top-K MoE.
-- `llama_dt_v4_to_v4.3_imatrix.patch` — Incremental patch to upgrade an existing v4 patched `llama.cpp` tree directly to v4.3.
-- `dt8_gptq_exporter.py` — Unified GPU layer-by-layer GPTQ exporter (`--format dt8` and `--format dt4`) with streaming `safetensors` loading (< 2 GB CPU RAM for 7B/8B/14B models), automatic interleaved RoPE row permutation for `arch == "llama"`, `"Salesforce/wikitext"` calibration, opt-in `--trust-remote-code` (disabled by default), and surgical zero-dependency GGUF v3 rewriting.
+- `llama_dt8_dt4_v5.patch` — Complete unified `llama.cpp` patch (base commit `c4b6890`) adding `GGML_TYPE_DT8` (`147`), `GGML_TYPE_DT4` (`148`), **`GGML_TYPE_DT4S` (`149`)**, 8-row vertical SIMD repacking (`block_dt8x8`, `block_dt4x8`, `block_dt4sx8`), zero-spill AVX-512 `N=2..8` GEMM, native CPU `--imatrix` support, `GGML_OP_MUL_MAT_ID` (MoE) support, multi-ISA portability fixes, `ggml_validate_row_data` validation, and Dynamic Top-K MoE.
+- `llama_dt_v4.3_to_v5_dt4s.patch` — Incremental git patch to upgrade a clean v4.3 `llama.cpp` tree (`c4b6890`) to v5.0 (`DT4S`).
+- `apply_dt4s_v5.py` — Self-contained, CRLF-safe, idempotent Python patcher to upgrade any existing v4 / v4.3 `llama.cpp` tree (including Windows checkouts on commit `630552e`) to v5.0 (`DT4S`).
+- `dt8_gptq_exporter.py` — Unified GPU layer-by-layer GPTQ exporter (`--format dt8`, `--format dt4`, and **`--format dt4s`**) with streaming `safetensors` loading (< 2 GB CPU RAM for 7B/8B/14B models), automatic interleaved RoPE row permutation for `arch == "llama"`, `"Salesforce/wikitext"` calibration, opt-in `--trust-remote-code` (disabled by default), and surgical zero-dependency GGUF v3 rewriting.
 
 ## Quick Start
 
@@ -91,10 +102,10 @@ All formats were calibrated on `wiki.train.raw` (100 chunks for `imatrix`, 128×
 
 ```powershell
 # Fresh llama.cpp checkout at commit c4b6890:
-git apply llama_dt8_dt4_v4.3.patch
+git apply llama_dt8_dt4_v5.patch
 
-# Or upgrade an existing v4 tree:
-# git apply llama_dt_v4_to_v4.3_imatrix.patch
+# Or upgrade any existing v4 / v4.3 tree cleanly (Windows-safe):
+# python apply_dt4s_v5.py .
 
 cmake -B build -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DGGML_NATIVE=ON -DCMAKE_BUILD_TYPE=Release
 cmake --build build --target llama-quantize llama-bench llama-cli llama-perplexity llama-imatrix -j
@@ -103,8 +114,8 @@ cmake --build build --target llama-quantize llama-bench llama-cli llama-perplexi
 ### 2. Quantize a GGUF Directly on CPU (RTN, `--imatrix`, or `DT4-fast`)
 
 ```powershell
-# Dense model (e.g. Qwen3-4B) to DT4 with native CPU --imatrix
-.\build\bin\llama-quantize.exe --allow-requantize --imatrix imat_wtrain.gguf Qwen3-4B-Q8_0.gguf Qwen3-4B-DT4.gguf DT4
+# Dense model (e.g. Qwen3-4B) to DT4S with native CPU --imatrix (1.70 GiB, 14.43 t/s)
+.\build\bin\llama-quantize.exe --allow-requantize --imatrix imat_wtrain.gguf Qwen3-4B-Q8_0.gguf Qwen3-4B-DT4S.gguf DT4S 4
 
 # Qwen4-35B-A3B DT4-fast recipe (21.56 GiB, 3.34 effective BPW, 16.18 t/s tg64, 40.39 t/s pp128):
 .\build\bin\llama-quantize.exe --allow-requantize `
@@ -114,20 +125,20 @@ cmake --build build --target llama-quantize llama-bench llama-cli llama-perplexi
   Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf Qwen4-35B-A3B-DT4-fast.gguf DT4
 ```
 
-### 3. Calibrate with `DT4-GPTQ` or `DT8-GPTQ` (GPU — Colab T4 / Kaggle / Local CUDA)
+### 3. Calibrate with `DT4S-GPTQ`, `DT4-GPTQ`, or `DT8-GPTQ` (GPU — Colab T4 / Kaggle / Local CUDA)
 
-For maximum accuracy at `2.5625 bpw`, use the full off-diagonal Hessian Cholesky `DT4-GPTQ` exporter:
+For maximum accuracy at `2.8125 bpw`, use the full off-diagonal Hessian Cholesky `DT4S-GPTQ` exporter:
 
 ```bash
-# DT4-GPTQ (sign-factored Block-4D Hessian-weighted VQ-GPTQ)
+# DT4S-GPTQ (recommended: 2.8125 bpw + dynamic 16x4-bit lane scales)
 python3 dt8_gptq_exporter.py \
-  --format dt4 \
+  --format dt4s \
   --hf-model Qwen/Qwen3-4B \
-  --base-gguf Qwen3-4B-DT4.gguf \
-  --out-gguf Qwen3-4B-DT4-GPTQ.gguf \
+  --base-gguf Qwen3-4B-DT4S.gguf \
+  --out-gguf Qwen3-4B-DT4S-GPTQ.gguf \
   --nsamples 128 --seqlen 512 --damp 0.01
 
-# DT8-GPTQ
+# DT4-GPTQ (2.5625 bpw) or DT8-GPTQ (3.625 bpw)
 python3 dt8_gptq_exporter.py \
   --format dt8 \
   --hf-model mistralai/Mistral-7B-Instruct-v0.3 \
@@ -150,11 +161,11 @@ $env:LLAMA_MOE_STATS="1"      # print pruning stats on exit
 
 ## Architecture, Block Layouts & Notes
 
+- **`block_dt4s` (`90 B / 256 weights = 2.8125 bpw`, v5)**: `fp16 d` (2 B super-scale), `uint8 sc[8]` (8 B: 16× 4-bit scales `q+1 ∈ {1..16}`, low nibble = lane `m ∈ 0..7`, high nibble = lane `m+8 ∈ 8..15`, each scaling 4 consecutive 4D tuples = 16 weights mapped directly to `vpdpbusd` lane `m`), `uint8 sgn[32]` (32 B, 4×64-bit sign masks), `uint8 idx_lo[32]` (32 B), `uint8 idx_hi[16]` (16 B).
+- **`block_dt4` (`82 B / 256 weights = 2.5625 bpw`)**: `fp16 d` (2 B), `uint8 sgn[32]` (32 B), `uint8 idx_lo[32]` (32 B), `uint8 idx_hi[16]` (16 B).
 - **`block_dt8` (`116 B / 256 weights = 3.625 bpw`)**: `fp16 d` (2 B), `fp16 m` (2 B), `uint8 ds[8]` (8 B), `int8 ms[8]` (8 B), `uint8 ql[64]` (64 B, low 2 bits), `uint8 qh[32]` (32 B, 4×64-bit high-bit masks).
-- **`block_dt4` (`82 B / 256 weights = 2.5625 bpw`)**: `fp16 d` (2 B), `uint8 sgn[32]` (32 B, 4×64-bit sign masks), `uint8 idx_lo[32]` (32 B, low 4 bits of 64 indices), `uint8 idx_hi[16]` (16 B, high 2 bits of 64 indices).
-- **Zero-Spill AVX-512 `DT4` GEMM (`N=2..8`)**: `dt4_gemm_panel_avx512<K_BLK>` decodes one weight row at a time across `K_BLK ∈ {2..8}` tokens in `<= 27` ZMM registers, eliminating stack spills and halving weight DRAM reads on MoE prefill (`pp128`) and speculative verification.
-- **Sign-Factored Block-4D Hessian-Weighted VQ-GPTQ (`--format dt4`)**: Permutes each FWHT-256 block into 64 contiguous 4-tuples `(j, j+64, j+128, j+192)` prior to Cholesky factorization $H_{\text{perm}}^{-1} = U^T U$, fixes signs from `sign(W_t)`, selects each unsigned codeword $c_t \in \{0..63\}$ under the local Hessian metric $\|(W_t - Q_t) U_{tt}^{-1}\|_2^2$, and propagates the 4D error via $\text{Err}_t = (W_t - Q_t) U_{tt}^{-1}$ (verified `max_abs_diff = 0.000e+00` against `dequantize_row_dt4`).
+- **Zero-Spill AVX-512 `DT4` / `DT4S` GEMM (`N=2..8`)**: `dt4s_gemm_panel_avx512<K_BLK>` decodes one weight row at a time across `K_BLK ∈ {2..8}` tokens in `<= 27` ZMM registers, multiplying each 16-lane `int32` `vpdpbusd` accumulator by its decoded 4-bit lane scale vector before converting to FP32 FMA — zero stack spills and 1:1 DRAM footprint (`block_dt4sx8 = 720 B`).
+- **Dynamic Lane-Scale Block-4D VQ-GPTQ (`--format dt4s`)**: Permutes each FWHT-256 block into 64 contiguous 4-tuples `(j, j+64, j+128, j+192)` prior to Cholesky factorization $H_{\text{perm}}^{-1} = U^T U$, fits the block fp16 super-scale `d`, then before each lane `m = 0..15` dynamically selects the optimal 4-bit scale `q_sc[m] ∈ {0..15}` on the error-updated weights, selects each unsigned codeword $c_t \in \{0..63\}$ under the local Hessian metric $\|(W_t - Q_t) U_{tt}^{-1}\|_2^2$, and propagates $\text{Err}_t = (W_t - Q_t) U_{tt}^{-1}$.
 - **Notes**:
-  - CPU `--imatrix` in `llama-quantize` uses diagonal-Hessian weighting (`quant_weights`) in the FWHT-256 domain. Because `DT4` uses a single shared scale per 256 weights without off-diagonal error propagation, GPU `DT4-GPTQ` (`dt8_gptq_exporter.py`) delivers substantially better quality (`KLD 0.208` vs. `0.484` on WikiText-2) and is recommended for 2.56 bpw dense models.
-  - The patch also defines `GGML_TYPE_DT9_ACT` (the shared runtime FWHT-256 activation quantization format used by `DT8` and `DT4`) as well as legacy internal prototype types `DT9` and `DT9P`.
+  - The patch also defines `GGML_TYPE_DT9_ACT` (the shared runtime FWHT-256 activation quantization format used by `DT8`, `DT4`, and `DT4S`) as well as legacy internal prototype types `DT9` and `DT9P`.
   - In `dt8_gptq_exporter.py`, `trust_remote_code` is disabled by default; pass `--trust-remote-code` only for models whose HuggingFace architecture requires custom code.

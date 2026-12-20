@@ -3,6 +3,7 @@
 DT8 / DT4 GPTQ Exporter for llama.cpp:
   - `--format dt8`: GGML_TYPE_DT8 = 147 (3.625 bpw, FWHT-256 3-bit asymmetric, 116 B / 256 weights)
   - `--format dt4`: GGML_TYPE_DT4 = 148 (2.5625 bpw, FWHT-256 4D VQ 64-entry, 82 B / 256 weights)
+  - `--format dt4s`: GGML_TYPE_DT4S = 149 (2.8125 bpw, FWHT-256 4D VQ + 16x4-bit sub-block scales, 90 B / 256 weights)
 
 Calibrates a HuggingFace causal LM (e.g. Qwen/Qwen3-4B, mistralai/Mistral-7B-Instruct-v0.3)
 layer-by-layer with true Hessian-rotated GPTQ in the FWHT-256 domain (scalar GPTQ for DT8,
@@ -42,6 +43,11 @@ GGML_TYPE_DT4 = 148
 LLAMA_FTYPE_MOSTLY_DT4 = 148
 QK_DT4 = 256
 BLOCK_DT4_BYTES = 82
+
+GGML_TYPE_DT4S = 149
+LLAMA_FTYPE_MOSTLY_DT4S = 149
+QK_DT4S = 256
+BLOCK_DT4S_BYTES = 90
 
 DT9_SIGN_MASK = [
     0x9E3779B97F4A7C15,
@@ -203,6 +209,58 @@ def pack_dt4_blocks_np(
     out[:, 2:34] = sgn_packed
     out[:, 34:66] = idx_lo
     out[:, 66:82] = idx_hi
+    return out.tobytes()
+
+
+def pack_dt4s_blocks_np(
+    d_fp16: np.ndarray,
+    sc_u8: np.ndarray,
+    sgn_bits: np.ndarray,
+    idx_u8: np.ndarray,
+) -> bytes:
+    """
+    Pack quantized DT4S block arrays into raw bytes matching `struct block_dt4s` (90 B):
+        ggml_half d;          // 2 B  (offset 0): fp16 super-scale
+        uint8_t   sc[8];      // 8 B  (offset 2): 16x 4-bit sub-block scales (q+1 in 1..16)
+        uint8_t   sgn[32];    // 32 B (offset 10): 4 x 64-bit little-endian sign masks
+        uint8_t   idx_lo[32]; // 32 B (offset 42): low 4 bits of 64 indices
+        uint8_t   idx_hi[16]; // 16 B (offset 74): high 2 bits of 64 indices
+    Inputs have leading shape (M, nb) or (N_blocks,):
+        d_fp16:   float16 (...,)
+        sc_u8:    uint8   (..., 16)    with values 0..15 (effective scale = d * (q + 1))
+        sgn_bits: uint8   (..., 4, 64) with values 0 or 1 (1 = negative)
+        idx_u8:   uint8   (..., 64)    with values 0..63
+    """
+    n_blocks = d_fp16.size
+    d_f16 = np.ascontiguousarray(d_fp16.reshape(n_blocks), dtype="<f2")
+    sc = np.ascontiguousarray(sc_u8.reshape(n_blocks, 16), dtype=np.uint8)
+    sgn = np.ascontiguousarray(sgn_bits.reshape(n_blocks, 4, 64), dtype=np.uint8)
+    idx = np.ascontiguousarray(idx_u8.reshape(n_blocks, 64), dtype=np.uint8)
+
+    # sc[8]: low nibble = lane m (0..7), high nibble = lane m+8 (8..15)
+    sc_packed = ((sc[:, 0:8] & np.uint8(0x0F)) | ((sc[:, 8:16] & np.uint8(0x0F)) << np.uint8(4))).astype(np.uint8)
+
+    # sgn[32]: 4 x uint64 little-endian masks
+    sgn_packed = np.packbits(sgn, axis=2, bitorder="little").reshape(n_blocks, 32)
+
+    # idx_lo[32]: (idx[j] & 0x0F) | ((idx[j + 32] & 0x0F) << 4)
+    idx_lo = ((idx[:, 0:32] & np.uint8(0x0F)) | ((idx[:, 32:64] & np.uint8(0x0F)) << np.uint8(4))).astype(np.uint8)
+
+    # idx_hi[16]: high 2 bits of idx[j + 0, 16, 32, 48] at shifts 0, 2, 4, 6
+    hi = ((idx >> np.uint8(4)) & np.uint8(0x03)).astype(np.uint8)
+    idx_hi = (
+        hi[:, 0:16]
+        | (hi[:, 16:32] << np.uint8(2))
+        | (hi[:, 32:48] << np.uint8(4))
+        | (hi[:, 48:64] << np.uint8(6))
+    ).astype(np.uint8)
+
+    out = np.empty((n_blocks, BLOCK_DT4S_BYTES), dtype=np.uint8)
+    out[:, 0:2] = d_f16.view(np.uint8).reshape(n_blocks, 2)
+    out[:, 2:10] = sc_packed
+    out[:, 10:42] = sgn_packed
+    out[:, 42:74] = idx_lo
+    out[:, 74:90] = idx_hi
     return out.tobytes()
 
 
@@ -814,6 +872,240 @@ def gptq_quantize_dt4_layer(
 
 
 # ---------------------------------------------------------------------------
+# GPU-accelerated DT4S-GPTQ Core (Block-4D Hessian VQ-GPTQ + 16x4b Sub-Scales)
+# ---------------------------------------------------------------------------
+def _fit_dt4s_super_scale_torch(w_blk_tuples, cb, cb_norm2):
+    """
+    Fit fp16 super-scale `d` for a 256-weight DT4S block (16 lanes x 4 tuples x 4 coords)
+    matching `quantize_row_dt4s_ref` in ggml-quants.c.
+    w_blk_tuples: (M, 64, 4) float32 on device
+    Returns:
+      d_fp16: (M,) float16
+      d_f32:  (M,) float32 (exact fp16-rounded super-scale)
+    """
+    import torch
+
+    M = w_blk_tuples.shape[0]
+    w_abs = w_blk_tuples.abs().view(M, 16, 4, 4)  # (M, 16 lanes, 4 tuples, 4 coords)
+    g_rms = torch.sqrt(torch.mean(w_abs * w_abs, dim=(2, 3)))  # (M, 16)
+    g_sc = torch.where(g_rms >= 1e-12, g_rms / (DT4_CB_RMS * 0.85), torch.zeros_like(g_rms))
+
+    dots_raw = torch.matmul(w_abs, cb.T)  # (M, 16, 4, 64)
+
+    for _ in range(3):
+        inv_g = torch.where(g_sc > 1e-12, 1.0 / g_sc.clamp_min(1e-12), torch.zeros_like(g_sc))
+        err = cb_norm2.view(1, 1, 1, 64) - (2.0 * inv_g.view(M, 16, 1, 1)) * dots_raw
+        best_c = torch.argmin(err, dim=3)  # (M, 16, 4)
+        best_dot = torch.gather(dots_raw, 3, best_c.unsqueeze(3)).squeeze(3)  # (M, 16, 4)
+        best_n2 = cb_norm2[best_c]  # (M, 16, 4)
+        num = best_dot.sum(dim=2)  # (M, 16)
+        den = best_n2.sum(dim=2)   # (M, 16)
+        g_sc = torch.where((g_rms >= 1e-12) & (den > 0.0), num / den.clamp_min(1e-12), torch.zeros_like(g_sc))
+
+    max_g = g_sc.max(dim=1).values  # (M,)
+    active = max_g >= 1e-12
+    d_init = torch.where(active, max_g / 16.0, torch.zeros_like(max_g))
+
+    # Quantize 4-bit lane scales and do 1 closed-form super-scale refinement
+    q_sc = torch.where(
+        active.unsqueeze(1),
+        torch.clamp(torch.round(g_sc / d_init.clamp_min(1e-12).unsqueeze(1)) - 1.0, 0.0, 15.0),
+        torch.zeros_like(g_sc),
+    )
+    eff = d_init.unsqueeze(1) * (q_sc + 1.0)  # (M, 16)
+    inv_e = torch.where(eff > 1e-12, 1.0 / eff.clamp_min(1e-12), torch.zeros_like(eff))
+    err = cb_norm2.view(1, 1, 1, 64) - (2.0 * inv_e.view(M, 16, 1, 1)) * dots_raw
+    best_c = torch.argmin(err, dim=3)
+    best_dot = torch.gather(dots_raw, 3, best_c.unsqueeze(3)).squeeze(3)
+    best_n2 = cb_norm2[best_c]
+    sf = q_sc + 1.0  # (M, 16)
+    num_d = (sf * best_dot.sum(dim=2)).sum(dim=1)
+    den_d = (sf * sf * best_n2.sum(dim=2)).sum(dim=1)
+    d_ref = torch.where(active & (den_d > 0.0), num_d / den_d.clamp_min(1e-12), d_init)
+
+    d_fp16 = d_ref.to(torch.float16)
+    d_f32 = d_fp16.to(torch.float32)
+    return d_fp16, d_f32
+
+
+def _fit_dt4s_lane_qsc_torch(w_lane_tuples, d_f32, cb, cb_norm2):
+    """
+    Dynamically pick the optimal 4-bit lane scale q_sc in {0..15} (eff_scale = d_f32 * (q+1))
+    for one 16-weight lane (4 consecutive 4D tuples) after GPTQ error propagation.
+    w_lane_tuples: (M, 4, 4) float32 on device
+    d_f32:         (M,) float32 on device
+    Returns:
+      q_sc: (M,) int64 in 0..15
+    """
+    import torch
+
+    M = w_lane_tuples.shape[0]
+    w_abs = w_lane_tuples.abs()  # (M, 4, 4)
+    dots_raw = torch.matmul(w_abs, cb.T)  # (M, 4, 64)
+    w_n2 = (w_abs * w_abs).sum(dim=(1, 2))  # (M,)
+
+    # Evaluate all 16 discrete scales s = d_f32 * (1..16) in one vectorized pass: (M, 16)
+    q_grid = torch.arange(1, 17, device=w_lane_tuples.device, dtype=torch.float32)  # (16,)
+    scales = d_f32.unsqueeze(1) * q_grid.unsqueeze(0)  # (M, 16)
+    # For each (m, q, t): min_c [ s^2 * cb_norm2[c] - 2*s * dots_raw[m, t, c] ]
+    # Factor out s > 0: s * min_c [ s * cb_norm2[c] - 2 * dots_raw[m, t, c] ]
+    # Shape: (M, 16, 4, 64) -> small (M*4096 floats, e.g. 4096*4096 = 64 MB, fast on GPU)
+    best_q = torch.zeros(M, dtype=torch.long, device=w_lane_tuples.device)
+    best_err = torch.full((M,), float("inf"), dtype=torch.float32, device=w_lane_tuples.device)
+    for q in range(16):
+        s = scales[:, q]  # (M,)
+        s2 = s * s
+        # err_c(m, t, c) = s2[m]*cb_norm2[c] - 2*s[m]*dots_raw[m,t,c]
+        err_c = s2.view(M, 1, 1) * cb_norm2.view(1, 1, 64) - (2.0 * s).view(M, 1, 1) * dots_raw
+        min_t = err_c.min(dim=2).values.sum(dim=1) + w_n2  # (M,)
+        better = min_t < best_err
+        best_err = torch.where(better, min_t, best_err)
+        best_q = torch.where(better, torch.full_like(best_q, q), best_q)
+
+    active = d_f32 > 0.0
+    return torch.where(active, best_q, torch.zeros_like(best_q))
+
+
+def gptq_quantize_dt4s_layer(
+    W_orig,
+    H_orig,
+    Q_mat,
+    damp_percent: float = 0.01,
+) -> Tuple["torch.Tensor", bytes]:
+    """
+    Run exact Block-4D Hessian-weighted Vector-Quantized GPTQ in the FWHT-256 domain
+    for DT4S (2.8125 bpw, 90 B / 256 weights = DT4 + 16x 4-bit lane-aligned scales).
+
+    Before each of the 16 lanes m = 0..15 (covering 4D tuples t = 4m..4m+3), the 4-bit
+    sub-block scale q_sc[m] in {0..15} is dynamically refit to the updated weights W1
+    (after receiving GPTQ error propagated from lanes 0..m-1), then exact 4D Hessian
+    codeword selection and Cholesky error propagation run for t = 4m..4m+3.
+
+    Returns:
+      W_deq: (M, K) float32 dequantized weight in original basis
+      packed_bytes: exact `M * (K // 256) * 90` bytes for GGUF
+    """
+    import torch
+
+    M, K = W_orig.shape
+    assert K % QK_DT4S == 0, f"K={K} must be divisible by 256"
+    nb = K // QK_DT4S
+    device = W_orig.device
+
+    cb = torch.from_numpy(DT4_CB_NP).to(device=device, dtype=torch.float32)
+    cb_norm2 = torch.from_numpy(DT4_CB_NORM2_NP).to(device=device, dtype=torch.float32)
+
+    perm_256 = torch.arange(256, device=device).view(4, 64).T.reshape(256)
+    Q_perm = Q_mat[:, perm_256].contiguous()
+
+    W_perm = torch.matmul(W_orig.view(M, nb, 256), Q_perm).reshape(M, K).clone()
+
+    H_blk = H_orig.view(nb, 256, nb, 256).permute(0, 2, 1, 3)
+    H_perm = torch.matmul(Q_perm.T, torch.matmul(H_blk, Q_perm))
+    H_perm = H_perm.permute(0, 2, 1, 3).reshape(K, K).contiguous()
+    del H_blk
+
+    H_perm = 0.5 * (H_perm + H_perm.T)
+    diag = torch.diag(H_perm)
+    dead = diag <= 0.0
+    if dead.any():
+        H_perm[dead, dead] = 1.0
+        W_perm[:, dead] = 0.0
+
+    H_inv = _compute_cholesky_hinv(H_perm, damp_percent=damp_percent)
+    del H_perm
+
+    d_all = torch.empty((M, nb), dtype=torch.float16, device=device)
+    sc_all = torch.empty((M, nb, 16), dtype=torch.uint8, device=device)
+    sgn_all = torch.empty((M, nb, 4, 64), dtype=torch.uint8, device=device)
+    idx_all = torch.empty((M, nb, 64), dtype=torch.uint8, device=device)
+    W_q_perm = torch.empty((M, K), dtype=torch.float32, device=device)
+
+    for b_idx in range(nb):
+        i1 = b_idx * 256
+        i2 = i1 + 256
+
+        W1 = W_perm[:, i1:i2].clone()
+        Hinv1 = H_inv[i1:i2, i1:i2]
+        Err1 = torch.zeros_like(W1)
+
+        d_fp16, d_f32 = _fit_dt4s_super_scale_torch(W1.view(M, 64, 4), cb, cb_norm2)
+        d_all[:, b_idx] = d_fp16
+        active_row = d_f32 > 0.0
+
+        W1_q = torch.empty_like(W1)
+        sc_blk = torch.zeros((M, 16), dtype=torch.uint8, device=device)
+        sgn_blk = torch.zeros((M, 64, 4), dtype=torch.uint8, device=device)
+        idx_blk = torch.zeros((M, 64), dtype=torch.uint8, device=device)
+
+        U_diag = torch.stack([Hinv1[4 * t : 4 * t + 4, 4 * t : 4 * t + 4] for t in range(64)], dim=0)
+        U_diag_inv = torch.linalg.inv(U_diag)
+
+        # 16 lanes x 4 tuples = 64-step Block-4D VQ-GPTQ with dynamic lane scale refitting
+        for lane in range(16):
+            t_start = 4 * lane
+            lane_c0 = 16 * lane
+            lane_c1 = lane_c0 + 16
+            q_sc = _fit_dt4s_lane_qsc_torch(W1[:, lane_c0:lane_c1].view(M, 4, 4), d_f32, cb, cb_norm2)
+            sc_blk[:, lane] = q_sc.to(torch.uint8)
+            eff_d_col = (d_f32 * (q_sc.to(torch.float32) + 1.0)).unsqueeze(1)  # (M, 1)
+
+            for dt in range(4):
+                t = t_start + dt
+                c0 = 4 * t
+                c1 = c0 + 4
+                wt = W1[:, c0:c1]
+                U_inv_t = U_diag_inv[t]
+
+                neg_mask = wt < 0.0
+                sign_f = torch.where(neg_mask, -1.0, 1.0)
+
+                wt_u = torch.matmul(wt, U_inv_t)
+                scale_sgn = eff_d_col * sign_f
+                cand = scale_sgn.unsqueeze(1) * cb.unsqueeze(0)
+                cand_u = torch.matmul(cand, U_inv_t)
+                diff_u = cand_u - wt_u.unsqueeze(1)
+                dist2 = (diff_u * diff_u).sum(dim=2)
+
+                best_c = torch.argmin(dist2, dim=1)
+                best_c = torch.where(active_row, best_c, torch.zeros_like(best_c))
+
+                qt = scale_sgn * cb[best_c]
+                qt = torch.where(active_row.unsqueeze(1), qt, torch.zeros_like(qt))
+
+                idx_blk[:, t] = best_c.to(torch.uint8)
+                sgn_blk[:, t, :] = torch.where(
+                    active_row.unsqueeze(1),
+                    neg_mask.to(torch.uint8),
+                    torch.zeros_like(neg_mask, dtype=torch.uint8),
+                )
+                W1_q[:, c0:c1] = qt
+
+                err_t = torch.matmul(wt - qt, U_inv_t)
+                Err1[:, c0:c1] = err_t
+                if c1 < 256:
+                    W1[:, c1:] -= torch.matmul(err_t, Hinv1[c0:c1, c1:])
+
+        sc_all[:, b_idx, :] = sc_blk
+        sgn_all[:, b_idx, :, :] = sgn_blk.transpose(1, 2)
+        idx_all[:, b_idx, :] = idx_blk
+        W_q_perm[:, i1:i2] = W1_q
+
+        if i2 < K:
+            W_perm[:, i2:] -= torch.matmul(Err1, H_inv[i1:i2, i2:])
+
+    W_deq = torch.matmul(W_q_perm.view(M, nb, 256), Q_perm.T).reshape(M, K).contiguous()
+
+    packed = pack_dt4s_blocks_np(
+        d_all.cpu().numpy(),
+        sc_all.cpu().numpy(),
+        sgn_all.cpu().numpy(),
+        idx_all.cpu().numpy(),
+    )
+    return W_deq, packed
+
+
+# ---------------------------------------------------------------------------
 # Calibration Data Loader (WikiText-2)
 # ---------------------------------------------------------------------------
 def load_calibration_tokens(tokenizer, nsamples: int, seqlen: int, wiki_path: Optional[str]):
@@ -876,8 +1168,15 @@ def run_gptq_export(args) -> None:
         qk_block = QK_DT4
         block_bytes = BLOCK_DT4_BYTES
         quant_fn = gptq_quantize_dt4_layer
+    elif fmt == "dt4s":
+        tag = "DT4S-GPTQ"
+        ggml_type = GGML_TYPE_DT4S
+        llama_ftype = LLAMA_FTYPE_MOSTLY_DT4S
+        qk_block = QK_DT4S
+        block_bytes = BLOCK_DT4S_BYTES
+        quant_fn = gptq_quantize_dt4s_layer
     else:
-        raise ValueError(f"Unsupported --format: {args.format} (use 'dt8' or 'dt4')")
+        raise ValueError(f"Unsupported --format: {args.format} (use 'dt8', 'dt4', or 'dt4s')")
 
     t0 = time.time()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -1154,13 +1453,13 @@ def run_gptq_export(args) -> None:
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Export DT8-GPTQ (3.625 bpw) or DT4-GPTQ (2.5625 bpw) GGUF for llama.cpp"
+        description="Export DT8-GPTQ (3.625 bpw), DT4-GPTQ (2.5625 bpw), or DT4S-GPTQ (2.8125 bpw) GGUF for llama.cpp"
     )
     parser.add_argument(
         "--format",
-        choices=["dt8", "dt4"],
+        choices=["dt8", "dt4", "dt4s"],
         default="dt8",
-        help="Quantization format: 'dt8' (3.625 bpw, default) or 'dt4' (2.5625 bpw 4D VQ)",
+        help="Quantization format: 'dt8' (3.625 bpw, default), 'dt4' (2.5625 bpw), or 'dt4s' (2.8125 bpw + 16x4b scales)",
     )
     parser.add_argument("--hf-model", required=True, help="HuggingFace model ID or local path (e.g. Qwen/Qwen3-4B)")
     parser.add_argument("--base-gguf", required=True, help="Base GGUF file (supplies metadata, embeddings, attn_v, ffn_down, norms)")
