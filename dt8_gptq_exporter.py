@@ -1415,8 +1415,9 @@ def run_gptq_export(args) -> None:
                 n_h = int(model.config.num_attention_heads) if sub == "self_attn.q_proj" else int(
                     getattr(model.config, "num_key_value_heads", model.config.num_attention_heads)
                 )
-                row_bytes = (K // qk_block) * block_bytes
-                arr = np.frombuffer(packed_bytes, dtype=np.uint8).reshape(n_h, 2, M // n_h // 2, row_bytes)
+                M_cur, K_cur = W_f32.shape
+                row_bytes = (K_cur // qk_block) * block_bytes
+                arr = np.frombuffer(packed_bytes, dtype=np.uint8).reshape(n_h, 2, M_cur // n_h // 2, row_bytes)
                 packed_bytes = np.ascontiguousarray(arr.swapaxes(1, 2)).tobytes()
             replacements[gguf_name] = (ggml_type, packed_bytes)
             del W_f32, H_f32, W_deq
