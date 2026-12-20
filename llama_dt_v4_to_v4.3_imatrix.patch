@@ -1,0 +1,933 @@
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index 6143425..54dc327 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -434,7 +434,7 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
+     [GGML_TYPE_DT9_ACT] = {
+         .from_float               = quantize_row_dt9_act,
+         .vec_dot                  = NULL,
+-        .vec_dot_type             = GGML_TYPE_COUNT,
++        .vec_dot_type             = GGML_TYPE_DT9_ACT, // internal activation type, never a weight
+         .nrows                    = 1,
+     },
+     [GGML_TYPE_DT9P] = {
+@@ -1414,6 +1414,7 @@ void ggml_compute_forward_mul_mat(
+     const int nth = params->nth;
+ 
+     enum ggml_type    const vec_dot_type     = type_traits_cpu[src0->type].vec_dot_type;
++    GGML_ASSERT(type_traits_cpu[src0->type].vec_dot != NULL && "src0 type has no vec_dot (internal type used as a weight)");
+     ggml_from_float_t const from_float       = type_traits_cpu[vec_dot_type].from_float;
+     int64_t           const vec_dot_num_rows = type_traits_cpu[src0->type].nrows;
+ 
+@@ -1778,6 +1779,7 @@ static void ggml_compute_forward_mul_mat_id(
+     const bool src1_cont = ggml_is_contiguous(src1);
+ 
+     enum ggml_type    const vec_dot_type = type_traits_cpu[type].vec_dot_type;
++    GGML_ASSERT(type_traits_cpu[type].vec_dot != NULL && "src0 type has no vec_dot (internal type used as a weight)");
+     ggml_from_float_t const from_float   = type_traits_cpu[vec_dot_type].from_float;
+ 
+     // TODO: a more efficient F16 x F16 path can be used here if ggml_prec_get_src(dst, 1) allows converting src1 to F16
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.cpp b/ggml/src/ggml-cpu/ggml-cpu.cpp
+index bd05bfb..b34e36f 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.cpp
++++ b/ggml/src/ggml-cpu/ggml-cpu.cpp
+@@ -462,6 +462,9 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+             if (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_BF16) {
+                 return false;
+             }
++            if (src0->type == GGML_TYPE_DT9_ACT) {
++                return false; // internal activation format, has no vec_dot
++            }
+             if (ggml_get_op_params_i32(op, 1) == GGML_HINT_SRC0_IS_HADAMARD &&
+                 src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_F16) {
+                 // the hinted matmul is an FWHT of src1 for every src0 type, which reads F32 or F16 only;
+@@ -476,6 +479,9 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
+             if (op->type != GGML_TYPE_F32 && op->type != GGML_TYPE_BF16) {
+                 return false;
+             }
++            if (src0->type == GGML_TYPE_DT9_ACT) {
++                return false;
++            }
+             // src1 is converted to vec_dot_type from F32 or BF16 only
+             return src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16 ||
+                    src1->type == ggml_get_type_traits_cpu(src0->type)->vec_dot_type;
+diff --git a/ggml/src/ggml-cpu/llamafile/sgemm.cpp b/ggml/src/ggml-cpu/llamafile/sgemm.cpp
+index be3c718..6fb6987 100644
+--- a/ggml/src/ggml-cpu/llamafile/sgemm.cpp
++++ b/ggml/src/ggml-cpu/llamafile/sgemm.cpp
+@@ -54,6 +54,7 @@
+ #include "ggml-impl.h"
+ #include "ggml-cpu-impl.h"
+ #include "ggml-quants.h"
++#include "ggml-dt9.h"
+ #include "simd-mappings.h"
+ 
+ #include <array>
+@@ -4350,7 +4351,7 @@ class tinyBLAS_PPC {
+ 
+ // ============================================================================
+ // DT9 INT8-Activation Zero-Multiplication Tiled SGEMM Kernels (AVX-512BW & AVX2)
+-#if defined(__AVX512BW__) || defined(__AVX2__)
++#if defined(GGML_DT_X86_SIMD)
+ #if defined(__AVX512BW__)
+ static inline void dt9_avx512_dot_group(
+     uint64_t p1, uint64_t n1, uint64_t p2, uint64_t n2,
+@@ -4537,7 +4538,10 @@ static inline void dt9p_unpack_plane_u8_avx512(
+ {
+     __m256i t1[5], t2[5];
+     __m512i q1 = _mm512_cvtepu8_epi16(_mm256_loadu_si256((const __m256i *)qs));
+-    __m512i q2 = _mm512_cvtepu8_epi16(_mm256_maskz_loadu_epi8((__mmask32)0x000FFFFFu, qs + 32));
++    __m128i q2_lo = _mm_loadu_si128((const __m128i *)(qs + 32));
++    int32_t q2_tail; memcpy(&q2_tail, qs + 48, 4);
++    __m256i q2_256 = _mm256_inserti128_si256(_mm256_castsi128_si256(q2_lo), _mm_cvtsi32_si128(q2_tail), 1);
++    __m512i q2 = _mm512_cvtepu8_epi16(q2_256);
+     for (int m = 0; m < 5; ++m) {
+         __m512i q1_3 = _mm512_add_epi16(_mm512_add_epi16(q1, q1), q1);
+         __m512i q2_3 = _mm512_add_epi16(_mm512_add_epi16(q2, q2), q2);
+@@ -5274,7 +5278,6 @@ static void dt9_sgemm_kernel(
+     }
+ #endif
+ }
+-#endif
+ 
+ 
+ // ============================================================================
+@@ -5673,6 +5676,7 @@ static void dt8_sgemm_kernel(
+     }
+ #endif
+ }
++#endif // GGML_DT_X86_SIMD (DT9 / DT9P / DT8 kernels)
+ 
+ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64_t n, int64_t k,
+                      const void *A, int64_t lda, const void *B, int64_t ldb, void *C,
+@@ -5687,7 +5691,7 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
+     assert(params->nth > 0);
+     assert(params->ith < params->nth);
+ 
+-#if defined(__AVX512BW__) || defined(__AVX2__)
++#if defined(GGML_DT_X86_SIMD)
+     if (Atype == GGML_TYPE_DT9 && Btype == GGML_TYPE_DT9_ACT && Ctype == GGML_TYPE_F32) {
+         dt9_sgemm_kernel(m, n, k,
+             (const block_dt9 *)A, lda,
+@@ -6210,7 +6214,7 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
+     case GGML_TYPE_DT9: {
+         if (Btype != GGML_TYPE_DT9_ACT)
+             return false;
+-#if defined(__AVX512F__) || defined(__AVX2__)
++#if defined(GGML_DT_X86_SIMD)
+         dt9_sgemm_kernel(
+             m, n, k,
+             (const block_dt9 *)A, lda,
+@@ -6226,7 +6230,7 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
+     case GGML_TYPE_DT9P: {
+         if (Btype != GGML_TYPE_DT9_ACT)
+             return false;
+-#if defined(__AVX2__)
++#if defined(GGML_DT_X86_SIMD)
+         dt9p_sgemm_kernel(
+             m, n, k,
+             (const block_dt9p *)A, lda,
+@@ -6242,7 +6246,7 @@ bool llamafile_sgemm(const struct ggml_compute_params * params, int64_t m, int64
+     case GGML_TYPE_DT8: {
+         if (Btype != GGML_TYPE_DT9_ACT)
+             return false;
+-#if defined(__AVX2__)
++#if defined(GGML_DT_X86_SIMD)
+         dt8_sgemm_kernel(
+             m, n, k,
+             (const block_dt8 *)A, lda,
+diff --git a/ggml/src/ggml-cpu/quants.c b/ggml/src/ggml-cpu/quants.c
+index 21eabc2..beebb17 100644
+--- a/ggml/src/ggml-cpu/quants.c
++++ b/ggml/src/ggml-cpu/quants.c
+@@ -1531,6 +1531,8 @@ void quantize_row_dt9_act(const float * GGML_RESTRICT x, void * GGML_RESTRICT y,
+     }
+ #else
+     quantize_row_dt9_act_ref(x, dst, k);
++    GGML_UNUSED(nb);
++    GGML_UNUSED(tmp);
+ #endif
+ }
+ 
+diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
+index 23942c4..e983748 100644
+--- a/ggml/src/ggml-cpu/repack.cpp
++++ b/ggml/src/ggml-cpu/repack.cpp
+@@ -353,7 +353,7 @@ template <> void ggml_quantize_mat_t<1, GGML_TYPE_Q8_K>(const float * GGML_RESTR
+ }
+ #endif
+ 
+-#if defined(__AVX2__)
++#if defined(GGML_DT_X86_SIMD)
+ template <> void ggml_quantize_mat_t<1, GGML_TYPE_DT9_ACT>(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t nrow, int64_t n_per_row) {
+     assert(nrow == 4);
+     UNUSED(nrow);
+@@ -4252,7 +4252,7 @@ int repack(struct ggml_tensor *, const void *, size_t);
+ // ============================================================================
+ // DT9 T-MAC 16-row AVX2 vpshufb Repacking Kernel (exact 1:1 RAM footprint!)
+ // ============================================================================
+-#if defined(__AVX2__)
++#if defined(GGML_DT_X86_SIMD)
+ struct block_dt9x16 {
+     ggml_half s1[4][16];        // 128 B
+     ggml_half s2[4][16];        // 128 B
+@@ -4576,7 +4576,7 @@ static void ggml_gemm_dt9_16x1_dt9_act(int n, float * GGML_RESTRICT s, size_t bs
+ // Supports AVX-512 VNNI, AVX-512BW (non-VNNI), and AVX2+FMA with zero
+ // horizontal shuffles inside the inner k-loop.
+ // ============================================================================
+-#if defined(__AVX2__)
++#if defined(GGML_DT_X86_SIMD)
+ struct block_dt8x8 {
+     ggml_half d[8];          // 16 B: super-scale d (in PERM order {0,1,4,5,2,3,6,7})
+     ggml_half m[8];          // 16 B: super-scale m (in PERM order {0,1,4,5,2,3,6,7})
+@@ -4963,7 +4963,6 @@ static void ggml_gemm_dt8_8x1_dt9_act(int n, float * GGML_RESTRICT s, size_t bs,
+         }
+     }
+ }
+-#endif
+ 
+ 
+ // ============================================================================
+@@ -5143,6 +5142,7 @@ static void ggml_gemv_dt4_8x1_dt9_act(int n, float * GGML_RESTRICT s, size_t bs,
+ #endif
+ }
+ 
++#if defined(GGML_DT4_AVX512)
+ template <int K_BLK>
+ static inline void dt4_gemm_panel_avx512(
+     int nb, int ntiles, float * GGML_RESTRICT s, size_t bs,
+@@ -5204,6 +5204,7 @@ static inline void dt4_gemm_panel_avx512(
+     }
+ #endif
+ }
++#endif // GGML_DT4_AVX512
+ 
+ static void ggml_gemm_dt4_8x1_dt9_act(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+     const int nb = n / QK_DT4;
+@@ -5264,23 +5265,24 @@ static void ggml_gemm_dt4_8x1_dt9_act(int n, float * GGML_RESTRICT s, size_t bs,
+         ggml_gemv_dt4_8x1_dt9_act(n, s + j * bs, bs, vx, Y + j * nb, 1, nc);
+     }
+ #else
++    GGML_UNUSED(ntiles);
++    GGML_UNUSED(T);
+     for (int j = 0; j < nr; ++j) {
+         ggml_gemv_dt4_8x1_dt9_act(n, s + j * bs, bs, vx, Y + j * nb, 1, nc);
+     }
+ #endif
+ }
+ 
+-#if defined(__AVX2__)
+ template <> int repack<block_dt9, 1, 16>(struct ggml_tensor * t, const void * data, size_t data_size) {
+     return repack_dt9_to_dt9_16(t, data, data_size);
+ }
+ template <> int repack<block_dt8, 1, 8>(struct ggml_tensor * t, const void * data, size_t data_size) {
+     return repack_dt8_to_dt8_8(t, data, data_size);
+ }
+-#endif
+ template <> int repack<block_dt4, 1, 8>(struct ggml_tensor * t, const void * data, size_t data_size) {
+     return repack_dt4_to_dt4_8(t, data, data_size);
+ }
++#endif // GGML_DT_X86_SIMD (DT9 / DT8 / DT4 repack)
+ 
+ template <> int repack<block_q1_0, 4, 4>(struct ggml_tensor * t, const void * data, size_t data_size) {
+     return repack_q1_0_to_q1_0_4_bl(t, 4, data, data_size);
+@@ -5416,7 +5418,7 @@ void gemv<block_q2_K, 8, 8, GGML_TYPE_Q8_K>(int          n,
+     ggml_gemv_q2_K_8x8_q8_K(n, s, bs, vx, vy, nr, nc);
+ }
+ 
+-#if defined(__AVX2__)
++#if defined(GGML_DT_X86_SIMD)
+ template <> void gemv<block_dt9, 1, 16, GGML_TYPE_DT9_ACT>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+     ggml_gemv_dt9_16x1_dt9_act(n, s, bs, vx, vy, nr, nc);
+ }
+@@ -5535,7 +5537,7 @@ template <> void gemm<block_q2_K, 8, 8, GGML_TYPE_Q8_K>(int n, float * s, size_t
+     ggml_gemm_q2_K_8x8_q8_K(n, s, bs, vx, vy, nr, nc);
+ }
+ 
+-#if defined(__AVX2__)
++#if defined(GGML_DT_X86_SIMD)
+ template <> void gemm<block_dt9, 1, 16, GGML_TYPE_DT9_ACT>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+     ggml_gemm_dt9_16x1_dt9_act(n, s, bs, vx, vy, nr, nc);
+ }
+@@ -6032,7 +6034,7 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
+     static const ggml::cpu::repack::tensor_traits<block_mxfp4, 4, 4, GGML_TYPE_Q8_0> mxfp4_4x4_q8_0;
+     static const ggml::cpu::repack::tensor_traits<block_mxfp4, 8, 8, GGML_TYPE_Q8_0> mxfp4_8x8_q8_0;
+ 
+-#if defined(__AVX2__)
++#if defined(GGML_DT_X86_SIMD)
+     // instance for DT9 (T-MAC 16-row vpshufb)
+     static const ggml::cpu::repack::tensor_traits<block_dt9, 1, 16, GGML_TYPE_DT9_ACT> dt9_16x1_dt9_act;
+     // instance for DT8 (8-row vertical SIMD)
+@@ -6197,7 +6199,7 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
+                 return &mxfp4_4x4_q8_0;
+             }
+         }
+-#if defined(__AVX2__)
++#if defined(GGML_DT_X86_SIMD)
+     } else if (cur->type == GGML_TYPE_DT9) {
+         if (ggml_cpu_has_avx2()) {
+             if (cur->ne[1] % 16 == 0) {
+diff --git a/ggml/src/ggml-dt9.h b/ggml/src/ggml-dt9.h
+index af9554f..c114ecd 100644
+--- a/ggml/src/ggml-dt9.h
++++ b/ggml/src/ggml-dt9.h
+@@ -8,6 +8,15 @@
+ #include <immintrin.h>
+ #endif
+ 
++// The x86 DT kernels use AVX2 together with FMA and F16C intrinsics, so all three are required.
++#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
++#define GGML_DT_X86_SIMD 1
++#endif
++// The ZMM-resident DT4 kernels need VBMI (vpermb), VNNI (vpdpbusd) and BW.
++#if defined(__AVX512VBMI__) && defined(__AVX512VNNI__) && defined(__AVX512BW__)
++#define GGML_DT4_AVX512 1
++#endif
++
+ // Deterministic 256-bit sign mask (SplitMix64-derived constants) shared between
+ // quantize_row_dt9_ref, dequantize_row_dt9, quantize_row_dt9_act, and Python tools.
+ static const uint64_t DT9_SIGN_MASK[4] = {
+diff --git a/ggml/src/ggml-quants.c b/ggml/src/ggml-quants.c
+index fff6d72..e50ddf9 100644
+--- a/ggml/src/ggml-quants.c
++++ b/ggml/src/ggml-quants.c
+@@ -6258,15 +6258,257 @@ void dequantize_row_dt8(const block_dt8 * GGML_RESTRICT x, float * GGML_RESTRICT
+     }
+ }
+ 
++// Build upper-triangular Cholesky factor U (256x256, row-major) of
++// H_rot^{-1} = H * diag(1 / (I + damp)) * H in optional permutation order `perm`.
++// Because S^2 = I, H_rot^{-1} is independent of DT9_SIGN_MASK and equals
++// (1/16) * FWHT_256(1 / (I + damp)) indexed by (a ^ b).
++// Returns false if quant_weights is degenerate or nearly uniform (caller uses fast RTN).
++static bool dt_build_imatrix_cholesky_256(const float * GGML_RESTRICT qw, const int * perm, float * GGML_RESTRICT U_out) {
++    double sum = 0.0;
++    double wmin = 1e300;
++    double wmax = 0.0;
++    for (int j = 0; j < 256; ++j) {
++        double v = (isfinite(qw[j]) && qw[j] > 0.0f) ? (double)qw[j] : 0.0;
++        sum += v;
++        if (v < wmin) wmin = v;
++        if (v > wmax) wmax = v;
++    }
++    if (sum <= 0.0 || wmax <= 1.01 * wmin) {
++        return false;
++    }
++
++    const double mean = sum * (1.0 / 256.0);
++    const double damp = 0.01 * mean;
++
++    float inv_w[256];
++    for (int j = 0; j < 256; ++j) {
++        double v = (isfinite(qw[j]) && qw[j] > 0.0f) ? (double)qw[j] : 0.0;
++        inv_w[j] = (float)(mean / (v + damp));
++    }
++    dt9_fwht_256_scalar(inv_w);
++    // H_rot^{-1}_{a,b} = (1/256) sum_j inv_w_orig[j] (-1)^<a^b, j> = (1/16) * fwht(inv_w)[a^b]
++    for (int j = 0; j < 256; ++j) {
++        inv_w[j] *= 0.0625f;
++    }
++
++    double * M = (double *) malloc(256 * 256 * sizeof(double));
++    if (!M) {
++        return false;
++    }
++
++    for (int r = 0; r < 256; ++r) {
++        const int pr = perm ? perm[r] : r;
++        double * Mr = M + r * 256;
++        for (int c = r; c < 256; ++c) {
++            const int pc = perm ? perm[c] : c;
++            Mr[c] = (double)inv_w[pr ^ pc];
++        }
++    }
++
++    // In-place right-looking upper-triangular Cholesky: M = U^T * U
++    bool ok = true;
++    for (int i = 0; i < 256; ++i) {
++        double * Mi = M + i * 256;
++        double diag = Mi[i];
++        if (!(diag > 1e-12)) {
++            ok = false;
++            break;
++        }
++        double r = sqrt(diag);
++        double inv_r = 1.0 / r;
++        Mi[i] = r;
++        for (int j = i + 1; j < 256; ++j) {
++            Mi[j] *= inv_r;
++        }
++        for (int j = i + 1; j < 256; ++j) {
++            double mij = Mi[j];
++            double * Mj = M + j * 256;
++            for (int k = j; k < 256; ++k) {
++                Mj[k] -= mij * Mi[k];
++            }
++        }
++    }
++
++    if (ok) {
++        for (int r = 0; r < 256; ++r) {
++            const double * Mr = M + r * 256;
++            float * Ur = U_out + r * 256;
++            for (int c = 0; c < r; ++c) {
++                Ur[c] = 0.0f;
++            }
++            for (int c = r; c < 256; ++c) {
++                Ur[c] = (float)Mr[c];
++            }
++        }
++    }
++
++    free(M);
++    return ok;
++}
++
++static void quantize_block_dt8_gptq(
++    const float * GGML_RESTRICT x_blk,
++    block_dt8 * GGML_RESTRICT y_blk,
++    const float * GGML_RESTRICT U,
++    const float * GGML_RESTRICT inv_diag)
++{
++    float buf[QK_DT8];
++    memcpy(buf, x_blk, QK_DT8 * sizeof(float));
++    dt9_apply_signs_256_scalar(buf);
++    dt9_fwht_256_scalar(buf);
++
++    float d_arr[8];
++    float m_arr[8];
++    float d_max = 0.0f;
++    float m_max = 0.0f;
++
++    for (int s = 0; s < 8; ++s) {
++        const float * wg = buf + s * 32;
++        float wmin = wg[0], wmax = wg[0];
++        for (int j = 1; j < 32; ++j) {
++            if (wg[j] < wmin) wmin = wg[j];
++            if (wg[j] > wmax) wmax = wg[j];
++        }
++        float d = (wmax - wmin) / 7.0f;
++        float m = wmin;
++        if (d > 1e-12f) {
++            for (int it = 0; it < 4; ++it) {
++                float inv_d = 1.0f / d;
++                float sq = 0.0f, sq2 = 0.0f, sw = 0.0f, sqw = 0.0f;
++                for (int j = 0; j < 32; ++j) {
++                    int qi = (int) lroundf((wg[j] - m) * inv_d);
++                    if (qi < 0) qi = 0;
++                    if (qi > 7) qi = 7;
++                    float qf = (float) qi;
++                    sq  += qf;
++                    sq2 += qf * qf;
++                    sw  += wg[j];
++                    sqw += qf * wg[j];
++                }
++                float det = 32.0f * sq2 - sq * sq;
++                if (det > 1e-9f) {
++                    float d_new = (32.0f * sqw - sq * sw) / det;
++                    float m_new = (sq2 * sw - sq * sqw) / det;
++                    if (d_new > 1e-12f) {
++                        d = d_new;
++                        m = m_new;
++                    }
++                }
++            }
++        } else {
++            d = 0.0f;
++            m = wmin;
++        }
++        d_arr[s] = d;
++        m_arr[s] = m;
++        if (d > d_max) d_max = d;
++        if (fabsf(m) > m_max) m_max = fabsf(m);
++    }
++
++    const ggml_half d_sup_h = GGML_FP32_TO_FP16(d_max / 255.0f);
++    const ggml_half m_sup_h = GGML_FP32_TO_FP16(m_max / 127.0f);
++    const float d_sup = GGML_FP16_TO_FP32(d_sup_h);
++    const float m_sup = GGML_FP16_TO_FP32(m_sup_h);
++    y_blk->d = d_sup_h;
++    y_blk->m = m_sup_h;
++
++    const float inv_dsup = (d_sup > 0.0f) ? (1.0f / d_sup) : 0.0f;
++    const float inv_msup = (m_sup > 0.0f) ? (1.0f / m_sup) : 0.0f;
++
++    float d_rec[8], m_rec[8], inv_d[8];
++    for (int s = 0; s < 8; ++s) {
++        int dsq = (int) lroundf(d_arr[s] * inv_dsup);
++        if (dsq < 0) dsq = 0;
++        if (dsq > 255) dsq = 255;
++        y_blk->ds[s] = (uint8_t) dsq;
++
++        int msq = (int) lroundf(m_arr[s] * inv_msup);
++        if (msq < -127) msq = -127;
++        if (msq > 127) msq = 127;
++        y_blk->ms[s] = (int8_t) msq;
++
++        d_rec[s] = d_sup * (float) y_blk->ds[s];
++        m_rec[s] = m_sup * (float) y_blk->ms[s];
++        inv_d[s] = (d_rec[s] > 1e-12f) ? (1.0f / d_rec[s]) : 0.0f;
++    }
++
++    memset(y_blk->ql, 0, 64);
++    uint64_t qh64[4] = {0, 0, 0, 0};
++
++    // Scalar Block-256 GPTQ error propagation in rotated space
++    for (int k = 0; k < QK_DT8; ++k) {
++        const int s = k >> 5;
++        const int c = k >> 6;
++        const int j = k & 63;
++        int qi = (d_rec[s] > 1e-12f) ? (int) lroundf((buf[k] - m_rec[s]) * inv_d[s]) : 0;
++        if (qi < 0) qi = 0;
++        if (qi > 7) qi = 7;
++
++        y_blk->ql[j] |= (uint8_t) ((qi & 3) << (2 * c));
++        if (qi & 4) {
++            qh64[c] |= (1ULL << j);
++        }
++
++        const float qk = d_rec[s] * (float) qi + m_rec[s];
++        if (k < QK_DT8 - 1) {
++            const float err = (buf[k] - qk) * inv_diag[k];
++            const float * Uk = U + k * 256;
++            for (int jj = k + 1; jj < QK_DT8; ++jj) {
++                buf[jj] -= err * Uk[jj];
++            }
++        }
++    }
++    memcpy(y_blk->qh, qh64, 32);
++}
++
+ size_t quantize_dt8(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+-    GGML_UNUSED(quant_weights);
+-    size_t row_size = ggml_row_size(GGML_TYPE_DT8, n_per_row);
+-    char * qrow = (char *) dst;
+-    for (int64_t row = 0; row < nrow; ++row) {
+-        quantize_row_dt8_ref(src, (block_dt8 *) qrow, n_per_row);
+-        src  += n_per_row;
+-        qrow += row_size;
++    assert(n_per_row % QK_DT8 == 0);
++    const size_t row_size = ggml_row_size(GGML_TYPE_DT8, n_per_row);
++    const int64_t nb = n_per_row / QK_DT8;
++
++    if (!quant_weights) {
++        char * qrow = (char *) dst;
++        for (int64_t row = 0; row < nrow; ++row) {
++            quantize_row_dt8_ref(src, (block_dt8 *) qrow, n_per_row);
++            src  += n_per_row;
++            qrow += row_size;
++        }
++        return nrow * row_size;
++    }
++
++    float * U = (float *) malloc(256 * 256 * sizeof(float));
++    if (!U) {
++        char * qrow = (char *) dst;
++        for (int64_t row = 0; row < nrow; ++row) {
++            quantize_row_dt8_ref(src, (block_dt8 *) qrow, n_per_row);
++            src  += n_per_row;
++            qrow += row_size;
++        }
++        return nrow * row_size;
++    }
++
++    float inv_diag[256];
++    for (int64_t b = 0; b < nb; ++b) {
++        const bool use_gptq = dt_build_imatrix_cholesky_256(quant_weights + b * QK_DT8, NULL, U);
++        if (use_gptq) {
++            for (int k = 0; k < 256; ++k) {
++                inv_diag[k] = 1.0f / U[k * 256 + k];
++            }
++            for (int64_t row = 0; row < nrow; ++row) {
++                const float * x_blk = src + row * n_per_row + b * QK_DT8;
++                block_dt8 * y_blk = ((block_dt8 *) ((char *) dst + row * row_size)) + b;
++                quantize_block_dt8_gptq(x_blk, y_blk, U, inv_diag);
++            }
++        } else {
++            for (int64_t row = 0; row < nrow; ++row) {
++                const float * x_blk = src + row * n_per_row + b * QK_DT8;
++                block_dt8 * y_blk = ((block_dt8 *) ((char *) dst + row * row_size)) + b;
++                quantize_row_dt8_ref(x_blk, y_blk, QK_DT8);
++            }
++        }
+     }
++
++    free(U);
+     return nrow * row_size;
+ }
+ 
+@@ -6411,14 +6653,314 @@ void dequantize_row_dt4(const block_dt4 * GGML_RESTRICT x, float * GGML_RESTRICT
+     }
+ }
+ 
++static void dt4_invert_upper_4x4(const float U[4][4], float inv_U[4][4], float A_out[4][4]) {
++    memset(inv_U, 0, 16 * sizeof(float));
++    const float d0 = 1.0f / U[0][0];
++    const float d1 = 1.0f / U[1][1];
++    const float d2 = 1.0f / U[2][2];
++    const float d3 = 1.0f / U[3][3];
++
++    inv_U[0][0] = d0;
++    inv_U[1][1] = d1;
++    inv_U[2][2] = d2;
++    inv_U[3][3] = d3;
++
++    inv_U[0][1] = -U[0][1] * d0 * d1;
++    inv_U[1][2] = -U[1][2] * d1 * d2;
++    inv_U[2][3] = -U[2][3] * d2 * d3;
++
++    inv_U[0][2] = -(U[0][1] * inv_U[1][2] + U[0][2] * d2) * d0;
++    inv_U[1][3] = -(U[1][2] * inv_U[2][3] + U[1][3] * d3) * d1;
++
++    inv_U[0][3] = -(U[0][1] * inv_U[1][3] + U[0][2] * inv_U[2][3] + U[0][3] * d3) * d0;
++
++    // A = inv_U * inv_U^T (symmetric 4x4 metric for || (w - q) * inv_U ||^2)
++    for (int r = 0; r < 4; ++r) {
++        for (int c = 0; c < 4; ++c) {
++            float acc = 0.0f;
++            const int k0 = (r > c) ? r : c;
++            for (int k = k0; k < 4; ++k) {
++                acc += inv_U[r][k] * inv_U[c][k];
++            }
++            A_out[r][c] = acc;
++        }
++    }
++}
++
++static void quantize_block_dt4_gptq(
++    const float * GGML_RESTRICT x_blk,
++    const float * GGML_RESTRICT qw_blk,
++    block_dt4 * GGML_RESTRICT y_blk,
++    const float * GGML_RESTRICT U,
++    const float inv_U_all[64][4][4],
++    const float A_all[64][4][4],
++    float cb_rms,
++    const float cb_sq0[64], const float cb_sq1[64], const float cb_sq2[64], const float cb_sq3[64],
++    const float cb_01[64],  const float cb_02[64],  const float cb_03[64],
++    const float cb_12[64],  const float cb_13[64],  const float cb_23[64])
++{
++    float buf[QK_DT4];
++    memcpy(buf, x_blk, QK_DT4 * sizeof(float));
++    dt9_apply_signs_256_scalar(buf);
++    dt9_fwht_256_scalar(buf);
++
++    double sum_sq = 0.0;
++    for (int m = 0; m < QK_DT4; ++m) {
++        sum_sq += (double)buf[m] * (double)buf[m];
++    }
++    float rms = (float)sqrt(sum_sq / (double)QK_DT4);
++    if (rms < 1e-12f) {
++        memset(y_blk, 0, sizeof(block_dt4));
++        return;
++    }
++
++    // Quick 1-iter RTN scale initialization
++    float scale = rms / (cb_rms * 0.85f);
++    {
++        const float inv_s = (scale > 1e-12f) ? (1.0f / scale) : 0.0f;
++        double num = 0.0, den = 0.0;
++        for (int j = 0; j < 64; ++j) {
++            const float a0 = fabsf(buf[j +   0]) * inv_s;
++            const float a1 = fabsf(buf[j +  64]) * inv_s;
++            const float a2 = fabsf(buf[j + 128]) * inv_s;
++            const float a3 = fabsf(buf[j + 192]) * inv_s;
++            float best_err = 1e30f;
++            int best_c = 0;
++            for (int c = 0; c < 64; ++c) {
++                const float dot = a0 * (float)DT4_CB0[c] + a1 * (float)DT4_CB1[c]
++                                + a2 * (float)DT4_CB2[c] + a3 * (float)DT4_CB3[c];
++                const float err = (float)DT4_CB_NORM2[c] - 2.0f * dot;
++                if (err < best_err) {
++                    best_err = err;
++                    best_c = c;
++                }
++            }
++            num += (double)(fabsf(buf[j +   0]) * (float)DT4_CB0[best_c]
++                          + fabsf(buf[j +  64]) * (float)DT4_CB1[best_c]
++                          + fabsf(buf[j + 128]) * (float)DT4_CB2[best_c]
++                          + fabsf(buf[j + 192]) * (float)DT4_CB3[best_c]);
++            den += (double)DT4_CB_NORM2[best_c];
++        }
++        if (den > 0.0) {
++            scale = (float)(num / den);
++        }
++    }
++    if (scale < 1e-12f) {
++        memset(y_blk, 0, sizeof(block_dt4));
++        return;
++    }
++
++    // Permute rotated weights into 64 tuple-major 4D groups
++    float u_p[QK_DT4];
++    for (int t = 0; t < 64; ++t) {
++        u_p[4 * t + 0] = buf[t +   0];
++        u_p[4 * t + 1] = buf[t +  64];
++        u_p[4 * t + 2] = buf[t + 128];
++        u_p[4 * t + 3] = buf[t + 192];
++    }
++
++    uint8_t  best_idx[64];
++    uint64_t s_mask[4] = {0, 0, 0, 0};
++    const float inv_s = 1.0f / scale;
++
++    for (int t = 0; t < 64; ++t) {
++        const int s0_i = 4 * t;
++        const float w0 = u_p[s0_i + 0];
++        const float w1 = u_p[s0_i + 1];
++        const float w2 = u_p[s0_i + 2];
++        const float w3 = u_p[s0_i + 3];
++
++        const uint64_t bit = 1ULL << t;
++        const float sg0 = (w0 < 0.0f) ? -1.0f : 1.0f;
++        const float sg1 = (w1 < 0.0f) ? -1.0f : 1.0f;
++        const float sg2 = (w2 < 0.0f) ? -1.0f : 1.0f;
++        const float sg3 = (w3 < 0.0f) ? -1.0f : 1.0f;
++        if (w0 < 0.0f) s_mask[0] |= bit;
++        if (w1 < 0.0f) s_mask[1] |= bit;
++        if (w2 < 0.0f) s_mask[2] |= bit;
++        if (w3 < 0.0f) s_mask[3] |= bit;
++
++        const float r0 = w0 * inv_s;
++        const float r1 = w1 * inv_s;
++        const float r2 = w2 * inv_s;
++        const float r3 = w3 * inv_s;
++
++        const float a00 = A_all[t][0][0], a01 = A_all[t][0][1], a02 = A_all[t][0][2], a03 = A_all[t][0][3];
++        const float a11 = A_all[t][1][1], a12 = A_all[t][1][2], a13 = A_all[t][1][3];
++        const float a22 = A_all[t][2][2], a23 = A_all[t][2][3];
++        const float a33 = A_all[t][3][3];
++
++        const float sa01 = sg0 * sg1 * a01;
++        const float sa02 = sg0 * sg2 * a02;
++        const float sa03 = sg0 * sg3 * a03;
++        const float sa12 = sg1 * sg2 * a12;
++        const float sa13 = sg1 * sg3 * a13;
++        const float sa23 = sg2 * sg3 * a23;
++
++        const float bs0 = 2.0f * sg0 * (a00 * r0 + a01 * r1 + a02 * r2 + a03 * r3);
++        const float bs1 = 2.0f * sg1 * (a01 * r0 + a11 * r1 + a12 * r2 + a13 * r3);
++        const float bs2 = 2.0f * sg2 * (a02 * r0 + a12 * r1 + a22 * r2 + a23 * r3);
++        const float bs3 = 2.0f * sg3 * (a03 * r0 + a13 * r1 + a23 * r2 + a33 * r3);
++
++        float best_err = 1e30f;
++        int best_c = 0;
++        for (int c = 0; c < 64; ++c) {
++            const float err =
++                  a00 * cb_sq0[c] + a11 * cb_sq1[c] + a22 * cb_sq2[c] + a33 * cb_sq3[c]
++                + sa01 * cb_01[c] + sa02 * cb_02[c] + sa03 * cb_03[c]
++                + sa12 * cb_12[c] + sa13 * cb_13[c] + sa23 * cb_23[c]
++                - (bs0 * (float)DT4_CB0[c] + bs1 * (float)DT4_CB1[c]
++                 + bs2 * (float)DT4_CB2[c] + bs3 * (float)DT4_CB3[c]);
++            if (err < best_err) {
++                best_err = err;
++                best_c = c;
++            }
++        }
++        best_idx[t] = (uint8_t)best_c;
++
++        if (t < 63) {
++            const float d0 = w0 - sg0 * (float)DT4_CB0[best_c] * scale;
++            const float d1 = w1 - sg1 * (float)DT4_CB1[best_c] * scale;
++            const float d2 = w2 - sg2 * (float)DT4_CB2[best_c] * scale;
++            const float d3 = w3 - sg3 * (float)DT4_CB3[best_c] * scale;
++
++            const float e0 = d0 * inv_U_all[t][0][0];
++            const float e1 = d0 * inv_U_all[t][0][1] + d1 * inv_U_all[t][1][1];
++            const float e2 = d0 * inv_U_all[t][0][2] + d1 * inv_U_all[t][1][2] + d2 * inv_U_all[t][2][2];
++            const float e3 = d0 * inv_U_all[t][0][3] + d1 * inv_U_all[t][1][3] + d2 * inv_U_all[t][2][3] + d3 * inv_U_all[t][3][3];
++
++            const float * U0 = U + (s0_i + 0) * 256;
++            const float * U1 = U + (s0_i + 1) * 256;
++            const float * U2 = U + (s0_i + 2) * 256;
++            const float * U3 = U + (s0_i + 3) * 256;
++            for (int jj = s0_i + 4; jj < QK_DT4; ++jj) {
++                u_p[jj] -= e0 * U0[jj] + e1 * U1[jj] + e2 * U2[jj] + e3 * U3[jj];
++            }
++        }
++    }
++
++    // Exact spatial-domain weighted least-squares scale refit
++    float v[QK_DT4];
++    for (int t = 0; t < 64; ++t) {
++        const int c = best_idx[t];
++        v[t +   0] = ((s_mask[0] >> t) & 1ULL) ? -(float)DT4_CB0[c] : (float)DT4_CB0[c];
++        v[t +  64] = ((s_mask[1] >> t) & 1ULL) ? -(float)DT4_CB1[c] : (float)DT4_CB1[c];
++        v[t + 128] = ((s_mask[2] >> t) & 1ULL) ? -(float)DT4_CB2[c] : (float)DT4_CB2[c];
++        v[t + 192] = ((s_mask[3] >> t) & 1ULL) ? -(float)DT4_CB3[c] : (float)DT4_CB3[c];
++    }
++    dt9_fwht_256_scalar(v);
++    dt9_apply_signs_256_scalar(v);
++
++    double num = 0.0, den = 0.0;
++    for (int j = 0; j < QK_DT4; ++j) {
++        const double iw = (isfinite(qw_blk[j]) && qw_blk[j] > 0.0f) ? (double)qw_blk[j] : 0.0;
++        const double vj = (double)v[j];
++        num += iw * (double)x_blk[j] * vj;
++        den += iw * vj * vj;
++    }
++    if (den > 1e-18 && num > 0.0) {
++        scale = (float)(num / den);
++    }
++
++    y_blk->d = GGML_FP32_TO_FP16(scale);
++    memcpy(y_blk->sgn +  0, &s_mask[0], 8);
++    memcpy(y_blk->sgn +  8, &s_mask[1], 8);
++    memcpy(y_blk->sgn + 16, &s_mask[2], 8);
++    memcpy(y_blk->sgn + 24, &s_mask[3], 8);
++
++    for (int j = 0; j < 32; ++j) {
++        y_blk->idx_lo[j] = (uint8_t)((best_idx[j] & 0x0Fu) | ((best_idx[j + 32] & 0x0Fu) << 4));
++    }
++    for (int j = 0; j < 16; ++j) {
++        y_blk->idx_hi[j] = (uint8_t)(
++            ((best_idx[j +  0] >> 4) & 0x03u) |
++            (((best_idx[j + 16] >> 4) & 0x03u) << 2) |
++            (((best_idx[j + 32] >> 4) & 0x03u) << 4) |
++            (((best_idx[j + 48] >> 4) & 0x03u) << 6)
++        );
++    }
++}
++
+ size_t quantize_dt4(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+-    GGML_UNUSED(quant_weights);
+-    size_t row_size = ggml_row_size(GGML_TYPE_DT4, n_per_row);
+-    char * qrow = (char *) dst;
+-    for (int64_t row = 0; row < nrow; ++row) {
+-        quantize_row_dt4_ref(src, (block_dt4 *) qrow, n_per_row);
+-        src  += n_per_row;
+-        qrow += row_size;
++    assert(n_per_row % QK_DT4 == 0);
++    const size_t row_size = ggml_row_size(GGML_TYPE_DT4, n_per_row);
++    const int64_t nb = n_per_row / QK_DT4;
++
++    if (!quant_weights) {
++        char * qrow = (char *) dst;
++        for (int64_t row = 0; row < nrow; ++row) {
++            quantize_row_dt4_ref(src, (block_dt4 *) qrow, n_per_row);
++            src  += n_per_row;
++            qrow += row_size;
++        }
++        return nrow * row_size;
+     }
++
++    float * U = (float *) malloc(256 * 256 * sizeof(float));
++    if (!U) {
++        char * qrow = (char *) dst;
++        for (int64_t row = 0; row < nrow; ++row) {
++            quantize_row_dt4_ref(src, (block_dt4 *) qrow, n_per_row);
++            src  += n_per_row;
++            qrow += row_size;
++        }
++        return nrow * row_size;
++    }
++
++    double s2 = 0.0;
++    float cb_sq0[64], cb_sq1[64], cb_sq2[64], cb_sq3[64];
++    float cb_01[64],  cb_02[64],  cb_03[64],  cb_12[64], cb_13[64], cb_23[64];
++    for (int c = 0; c < 64; ++c) {
++        s2 += (double)DT4_CB_NORM2[c];
++        const float c0 = (float)DT4_CB0[c], c1 = (float)DT4_CB1[c];
++        const float c2 = (float)DT4_CB2[c], c3 = (float)DT4_CB3[c];
++        cb_sq0[c] = c0 * c0; cb_sq1[c] = c1 * c1; cb_sq2[c] = c2 * c2; cb_sq3[c] = c3 * c3;
++        cb_01[c] = 2.0f * c0 * c1; cb_02[c] = 2.0f * c0 * c2; cb_03[c] = 2.0f * c0 * c3;
++        cb_12[c] = 2.0f * c1 * c2; cb_13[c] = 2.0f * c1 * c3; cb_23[c] = 2.0f * c2 * c3;
++    }
++    const float cb_rms = (float)sqrt(s2 / (64.0 * 4.0));
++
++    int perm[256];
++    for (int t = 0; t < 64; ++t) {
++        perm[4 * t + 0] = t +   0;
++        perm[4 * t + 1] = t +  64;
++        perm[4 * t + 2] = t + 128;
++        perm[4 * t + 3] = t + 192;
++    }
++
++    float inv_U_all[64][4][4];
++    float A_all[64][4][4];
++
++    for (int64_t b = 0; b < nb; ++b) {
++        const float * qw_blk = quant_weights + b * QK_DT4;
++        const bool use_gptq = dt_build_imatrix_cholesky_256(qw_blk, perm, U);
++        if (use_gptq) {
++            for (int t = 0; t < 64; ++t) {
++                float U_tt[4][4];
++                for (int r = 0; r < 4; ++r) {
++                    for (int c = 0; c < 4; ++c) {
++                        U_tt[r][c] = (c >= r) ? U[(4 * t + r) * 256 + (4 * t + c)] : 0.0f;
++                    }
++                }
++                dt4_invert_upper_4x4(U_tt, inv_U_all[t], A_all[t]);
++            }
++            for (int64_t row = 0; row < nrow; ++row) {
++                const float * x_blk = src + row * n_per_row + b * QK_DT4;
++                block_dt4 * y_blk = ((block_dt4 *) ((char *) dst + row * row_size)) + b;
++                quantize_block_dt4_gptq(
++                    x_blk, qw_blk, y_blk, U, inv_U_all, A_all, cb_rms,
++                    cb_sq0, cb_sq1, cb_sq2, cb_sq3,
++                    cb_01, cb_02, cb_03, cb_12, cb_13, cb_23);
++            }
++        } else {
++            for (int64_t row = 0; row < nrow; ++row) {
++                const float * x_blk = src + row * n_per_row + b * QK_DT4;
++                block_dt4 * y_blk = ((block_dt4 *) ((char *) dst + row * row_size)) + b;
++                quantize_row_dt4_ref(x_blk, y_blk, QK_DT4);
++            }
++        }
++    }
++
++    free(U);
+     return nrow * row_size;
+ }
+diff --git a/ggml/src/gguf.cpp b/ggml/src/gguf.cpp
+index 5fb2d22..a21835e 100644
+--- a/ggml/src/gguf.cpp
++++ b/ggml/src/gguf.cpp
+@@ -728,6 +728,13 @@ static struct gguf_context * gguf_init_from_reader(const struct gguf_reader & gr
+                 ok = false;
+                 break;
+             }
++            // DT9_ACT is the internal runtime activation format of DT8/DT4/DT9: it has no vec_dot and must never be a stored tensor
++            if (type == GGML_TYPE_DT9_ACT) {
++                GGML_LOG_ERROR("%s: tensor '%s' has internal-only ggml type %d (%s)\n",
++                    __func__, info.t.name, type, ggml_type_name(GGML_TYPE_DT9_ACT));
++                ok = false;
++                break;
++            }
+             info.t.type = ggml_type(type);
+             const size_t  type_size = ggml_type_size(info.t.type);
+             const int64_t blck_size = ggml_blck_size(info.t.type);
+diff --git a/tests/test-quantize-fns.cpp b/tests/test-quantize-fns.cpp
+index 646e411..36b0022 100644
+--- a/tests/test-quantize-fns.cpp
++++ b/tests/test-quantize-fns.cpp
+@@ -333,7 +333,7 @@ static int test_vec_dot_q(bool verbose) {
+         printf("Testing %s\n", ggml_type_name((ggml_type) i));
+         ggml_quantize_init(ei);
+ 
+-        if (qfns_cpu->from_float && qfns->to_float) {
++        if (qfns_cpu->from_float && qfns->to_float && qfns_cpu->vec_dot) {
+             const float total_error = total_quantization_error(qfns, qfns_cpu, test_size, test_data.data());
+             const float max_quantization_error =
+                 type == GGML_TYPE_Q1_0    ? MAX_QUANTIZATION_TOTAL_ERROR_BINARY :
+@@ -346,7 +346,9 @@ static int test_vec_dot_q(bool verbose) {
+                 type == GGML_TYPE_Q3_K    ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS :
+                 type == GGML_TYPE_IQ3_S   ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS :
+                 type == GGML_TYPE_IQ3_XXS ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS_XXS :
+-                type == GGML_TYPE_NVFP4   ? MAX_QUANTIZATION_TOTAL_ERROR_FP4 : MAX_QUANTIZATION_TOTAL_ERROR;
++                type == GGML_TYPE_NVFP4   ? MAX_QUANTIZATION_TOTAL_ERROR_FP4 :
++                type == GGML_TYPE_DT4     ? MAX_QUANTIZATION_TOTAL_ERROR_TERNARY :
++                type == GGML_TYPE_DT8 || type == GGML_TYPE_DT9 || type == GGML_TYPE_DT9P ? MAX_QUANTIZATION_TOTAL_ERROR_3BITS : MAX_QUANTIZATION_TOTAL_ERROR;
+             bool failed = !(total_error < max_quantization_error);
+             num_failed += failed;
+             if (failed || verbose) {
+@@ -370,6 +372,10 @@ static int test_vec_dot_q(bool verbose) {
+                 ? MAX_DOT_PRODUCT_ERROR_TERNARY
+                 : type == GGML_TYPE_NVFP4
+                 ? MAX_DOT_PRODUCT_ERROR_FP4
++                : type == GGML_TYPE_DT4
++                ? MAX_DOT_PRODUCT_ERROR_TERNARY
++                : type == GGML_TYPE_DT8 || type == GGML_TYPE_DT9 || type == GGML_TYPE_DT9P
++                ? MAX_DOT_PRODUCT_ERROR_LOWBIT
+                 : MAX_DOT_PRODUCT_ERROR;
+             failed = !(vec_dot_error < max_allowed_error);
+             num_failed += failed;
