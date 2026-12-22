@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """
 DT8 / DT4 GPTQ Exporter for llama.cpp:
-  - `--format dt8`: GGML_TYPE_DT8 = 147 (3.625 bpw, FWHT-256 3-bit asymmetric, 116 B / 256 weights)
+  - `--format dt8`: GGML_TYPE_F32 = 0
+GGML_TYPE_DT8 = 147 (3.625 bpw, FWHT-256 3-bit asymmetric, 116 B / 256 weights)
   - `--format dt4`: GGML_TYPE_DT4 = 148 (2.5625 bpw, FWHT-256 4D VQ 64-entry, 82 B / 256 weights)
   - `--format dt4s`: GGML_TYPE_DT4S = 149 (2.8125 bpw, FWHT-256 4D VQ + 16x4-bit sub-block scales, 90 B / 256 weights)
+  - `--format dt18s`: GGML_TYPE_DT18S = 150 (1.8125 bpw, FWHT-256 4D Antipodal 32-entry VQ + 16x4-bit lane scales, 58 B / 256 weights)
+  - `--format d4ps32`: GGML_TYPE_D4PS32 = 152 (2.5625 bpw, FWHT-256 4D D4+1/4 Shifted Lattice 32-entry VQ + 16x4-bit lane scales, 82 B / 256 weights)
 
 Calibrates a HuggingFace causal LM (e.g. Qwen/Qwen3-4B, mistralai/Mistral-7B-Instruct-v0.3)
 layer-by-layer with true Hessian-rotated GPTQ in the FWHT-256 domain (scalar GPTQ for DT8,
@@ -24,6 +27,7 @@ import argparse
 import gc
 import math
 import os
+import pickle
 import struct
 import sys
 import time
@@ -34,6 +38,7 @@ import numpy as np
 # ---------------------------------------------------------------------------
 # Exact DT8 / DT4 / DT9 constants (must match ggml/src/ggml-dt9.h & ggml-common.h)
 # ---------------------------------------------------------------------------
+GGML_TYPE_F32 = 0
 GGML_TYPE_DT8 = 147
 LLAMA_FTYPE_MOSTLY_DT8 = 147
 QK_DT8 = 256
@@ -48,6 +53,54 @@ GGML_TYPE_DT4S = 149
 LLAMA_FTYPE_MOSTLY_DT4S = 149
 QK_DT4S = 256
 BLOCK_DT4S_BYTES = 90
+
+GGML_TYPE_DT18S = 150
+LLAMA_FTYPE_MOSTLY_DT18S = 150
+QK_DT18S = 256
+BLOCK_DT18S_BYTES = 58
+
+GGML_TYPE_D4PS32 = 152
+LLAMA_FTYPE_MOSTLY_D4PS32 = 152
+QK_D4PS32 = 256
+BLOCK_D4PS32_BYTES = 82
+
+# Exact 32-entry 4D D4+1/4 Shifted Lattice Codebook matching D4PS32_CB0..3_PAR in ggml-dt9.h
+# Stored in C as CB[k] = 4*a[k] - 1 in {1, 5, 9}; here a[k] = (CB[k] + 1) / 4 in {0.5, 1.5, 2.5}.
+D4PS32_CB0_RAW = np.array([
+    1, 1, 1, 1, 5, 1, 1, 1, 5, 5, 5, 1, 1, 1, 1, 5,
+    5, 5, 9, 1, 1, 1, 1, 1, 1, 5, 5, 5, 5, 9, 9, 9,
+], dtype=np.uint8)
+D4PS32_CB1_RAW = np.array([
+    1, 1, 1, 5, 1, 1, 5, 5, 1, 1, 5, 1, 1, 5, 9, 1,
+    5, 5, 1, 1, 1, 5, 5, 9, 9, 1, 1, 5, 9, 1, 1, 5,
+], dtype=np.uint8)
+D4PS32_CB2_RAW = np.array([
+    1, 1, 5, 1, 1, 5, 1, 5, 1, 5, 1, 1, 9, 5, 1, 5,
+    1, 5, 1, 5, 9, 1, 9, 1, 5, 1, 9, 5, 1, 1, 5, 1,
+], dtype=np.uint8)
+D4PS32_CB3_PAR_RAW = np.array([
+    1, 133, 129, 129, 129, 5, 5, 1, 5, 1, 1, 9, 1, 133, 1, 133,
+    133, 129, 1, 137, 133, 137, 129, 133, 129, 137, 129, 5, 129, 133, 129, 129,
+], dtype=np.uint8)
+D4PS32_CB_ABS_NP = (
+    np.stack([D4PS32_CB0_RAW, D4PS32_CB1_RAW, D4PS32_CB2_RAW, D4PS32_CB3_PAR_RAW & 0x0F], axis=1).astype(np.float32) + 1.0
+) * 0.25  # (32, 4) in {0.5, 1.5, 2.5}
+D4PS32_CB_PAR_NP = ((D4PS32_CB3_PAR_RAW >> 7) & 1).astype(np.int32)  # (32,) parity bit
+D4PS32_CB_NORM2_NP = np.sum(D4PS32_CB_ABS_NP * D4PS32_CB_ABS_NP, axis=1).astype(np.float32)
+
+# Exact 32-entry 4D Antipodal Signed Codebook matching DT18S_CB0..3 in ggml-dt9.h
+DT18S_CB_NP = np.array([
+    [ 27,  16, -41,   1], [ 30, -40,  16,  20], [ 20,  44,  32,   0], [  4,  15,  30, -53],
+    [ 60,  -2,   8, -26], [  5,  -6, -43, -51], [ 12, -51,   9, -42], [ 55,  16,  -3,  48],
+    [ 66, -57, -59,  -4], [ 47,  78, -14, -54], [ 25, -50,  90, -28], [ 65,   7,  86,  19],
+    [  8, -27,-108,  30], [ 55,  98, -25,  27], [  1,  79, -79, -42], [ 33, -98, -20,  57],
+    [ 18,  24, -15,-117], [ 97,  17, -49, -56], [ 65, -40,  47,  84], [ 73,  38, -91,  23],
+    [108,  55,  29,   0], [101, -63,  36,  -9], [ 13,  55, -52,  99], [ 53, -27, -57,  95],
+    [ 57, -63, -29, -88], [ 11,  97,  74,  27], [ 75,  -9,  57, -83], [ 30,-120,  17, -21],
+    [118, -13, -21,  38], [ 50,  56,  40,  95], [ 46,  74,  69, -63], [ 18,  -7,-112, -62],
+], dtype=np.float32)
+DT18S_CB_NORM2_NP = np.sum(DT18S_CB_NP * DT18S_CB_NP, axis=1).astype(np.float32)
+DT18S_CB_RMS = 54.96
 
 DT9_SIGN_MASK = [
     0x9E3779B97F4A7C15,
@@ -262,6 +315,87 @@ def pack_dt4s_blocks_np(
     out[:, 42:74] = idx_lo
     out[:, 74:90] = idx_hi
     return out.tobytes()
+
+
+def pack_dt18s_blocks_np(
+    d_fp16: np.ndarray,
+    sc_u8: np.ndarray,
+    sgn_bits: np.ndarray,
+    idx_u8: np.ndarray,
+) -> bytes:
+    """
+    Pack quantized DT18S block arrays into raw bytes matching `struct block_dt18s` (58 B):
+        ggml_half d;          // 2 B  (offset 0): fp16 super-scale
+        uint8_t   sc[8];      // 8 B  (offset 2): 16x 4-bit lane scales (q+1 in 1..16)
+        uint8_t   sgn[8];     // 8 B  (offset 10): 64-bit antipodal sign mask (little-endian)
+        uint8_t   idx_lo[32]; // 32 B (offset 18): low 4 bits of 64 5-bit indices
+        uint8_t   idx_hi[8];  // 8 B  (offset 50): bit 4 of 64 5-bit indices (64-bit mask)
+
+    Shapes:
+      d_fp16:   (...,) float16
+      sc_u8:    (..., 16) uint8 in [0..15]
+      sgn_bits: (..., 64) uint8 in {0, 1}
+      idx_u8:   (..., 64) uint8 in [0..31]
+    """
+    d_f16 = np.ascontiguousarray(d_fp16, dtype=np.float16).reshape(-1)
+    n_blocks = d_f16.shape[0]
+    sc = np.ascontiguousarray(sc_u8, dtype=np.uint8).reshape(n_blocks, 16)
+    sgn = np.ascontiguousarray(sgn_bits, dtype=np.uint8).reshape(n_blocks, 64)
+    idx = np.ascontiguousarray(idx_u8, dtype=np.uint8).reshape(n_blocks, 64)
+
+    sc_packed = ((sc[:, 0:8] & np.uint8(0x0F)) | ((sc[:, 8:16] & np.uint8(0x0F)) << np.uint8(4))).astype(np.uint8)
+    sgn_packed = np.packbits(sgn, axis=1, bitorder="little")  # (n_blocks, 8)
+    idx_lo = ((idx[:, 0:32] & np.uint8(0x0F)) | ((idx[:, 32:64] & np.uint8(0x0F)) << np.uint8(4))).astype(np.uint8)
+    idx_hi = np.packbits((idx >> np.uint8(4)) & np.uint8(1), axis=1, bitorder="little")  # (n_blocks, 8)
+
+    out = np.empty((n_blocks, BLOCK_DT18S_BYTES), dtype=np.uint8)
+    out[:, 0:2] = d_f16.view(np.uint8).reshape(n_blocks, 2)
+    out[:, 2:10] = sc_packed
+    out[:, 10:18] = sgn_packed
+    out[:, 18:50] = idx_lo
+    out[:, 50:58] = idx_hi
+    return out.tobytes()
+
+
+def pack_d4ps32_blocks_np(
+    d_fp16: np.ndarray,
+    sc_u8: np.ndarray,
+    sgn_bits: np.ndarray,
+    idx_u8: np.ndarray,
+) -> bytes:
+    """
+    Pack quantized D4PS32 block arrays into raw bytes matching `struct block_d4ps32` (82 B):
+        ggml_half d;          // 2 B  (offset 0): fp16 super-scale (already scaled by 0.25)
+        uint8_t   sc[8];      // 8 B  (offset 2): 16x 4-bit sub-block scales (q+1 in 1..16)
+        uint8_t   sgn[32];    // 32 B (offset 10): 4 x 64-bit LE masks [s0, s1, s2, gm]
+        uint8_t   idx_lo[32]; // 32 B (offset 42): low 4 bits of 64 5-bit indices
+        uint8_t   idx_hi[8];  // 8 B  (offset 74): 64-bit LE mask of bit 4 of 64 indices
+    Inputs have leading shape (M, nb) or (N_blocks,):
+        d_fp16:   float16 (...,)
+        sc_u8:    uint8   (..., 16)    with values 0..15 (decoded as sc + 1 in 1..16)
+        sgn_bits: uint8   (..., 4, 64) with values 0 or 1 for [b0, b1, b2, gb]
+        idx_u8:   uint8   (..., 64)    with values 0..31
+    """
+    n_blocks = d_fp16.size
+    d_f16 = np.ascontiguousarray(d_fp16.reshape(n_blocks), dtype="<f2")
+    sc = np.ascontiguousarray(sc_u8.reshape(n_blocks, 16), dtype=np.uint8)
+    sgn = np.ascontiguousarray(sgn_bits.reshape(n_blocks, 4, 64), dtype=np.uint8)
+    idx = np.ascontiguousarray(idx_u8.reshape(n_blocks, 64), dtype=np.uint8)
+
+    sc_packed = ((sc[:, 0:8] & np.uint8(0x0F)) | ((sc[:, 8:16] & np.uint8(0x0F)) << np.uint8(4))).astype(np.uint8)
+    sgn_packed = np.packbits(sgn, axis=2, bitorder="little").reshape(n_blocks, 32)
+    idx_lo = ((idx[:, 0:32] & np.uint8(0x0F)) | ((idx[:, 32:64] & np.uint8(0x0F)) << np.uint8(4))).astype(np.uint8)
+    hi = ((idx >> np.uint8(4)) & np.uint8(1)).astype(np.uint8)
+    idx_hi = np.packbits(hi, axis=1, bitorder="little").reshape(n_blocks, 8)
+
+    out = np.empty((n_blocks, BLOCK_D4PS32_BYTES), dtype=np.uint8)
+    out[:, 0:2] = d_f16.view(np.uint8).reshape(n_blocks, 2)
+    out[:, 2:10] = sc_packed
+    out[:, 10:42] = sgn_packed
+    out[:, 42:74] = idx_lo
+    out[:, 74:82] = idx_hi
+    return out.tobytes()
+
 
 
 # ---------------------------------------------------------------------------
@@ -1106,6 +1240,219 @@ def gptq_quantize_dt4s_layer(
 
 
 # ---------------------------------------------------------------------------
+# GPU-accelerated DT18S-GPTQ Core (Block-4D Antipodal VQ-GPTQ + 16x4b Scales)
+# ---------------------------------------------------------------------------
+def _fit_dt18s_super_scale_torch(w_blk_tuples, cb, cb_norm2):
+    """
+    Fit fp16 super-scale `d` for a 256-weight DT18S block (16 lanes x 4 tuples x 4 coords)
+    matching `quantize_row_dt18s_ref` in ggml-quants.c.
+    w_blk_tuples: (M, 64, 4) float32 on device
+    """
+    import torch
+
+    M = w_blk_tuples.shape[0]
+    w_lanes = w_blk_tuples.view(M, 16, 4, 4)
+    lane_rms = torch.sqrt((w_lanes * w_lanes).mean(dim=(2, 3)).clamp(min=0.0))  # (M, 16)
+    max_rms = lane_rms.max(dim=1).values  # (M,)
+    active = max_rms >= 1e-12
+
+    d_init = torch.where(active, (max_rms / 16.0) / float(DT18S_CB_RMS), torch.zeros_like(max_rms))
+    q_sc = torch.clamp(
+        torch.round(lane_rms / (max_rms.unsqueeze(1).clamp(min=1e-12) / 16.0)) - 1.0,
+        0.0, 15.0,
+    )  # (M, 16)
+
+    # 1-pass antipodal VQ refit for super-scale d
+    eff_d = (d_init.unsqueeze(1) * (q_sc + 1.0)).unsqueeze(2)  # (M, 16, 1)
+    dots = torch.einsum("mltd,cd->mltc", w_lanes, cb)  # (M, 16, 4, 32)
+    dist2 = (eff_d.unsqueeze(3) ** 2) * cb_norm2.view(1, 1, 1, 32) - 2.0 * eff_d.unsqueeze(3) * dots.abs()
+    best_c = torch.argmin(dist2, dim=3)  # (M, 16, 4)
+    best_dot = dots.gather(3, best_c.unsqueeze(3)).squeeze(3)  # (M, 16, 4)
+    best_n2 = cb_norm2[best_c]  # (M, 16, 4)
+
+    lane_num = best_dot.abs().sum(dim=2)  # (M, 16)
+    lane_den = best_n2.sum(dim=2)  # (M, 16)
+    opt_s = torch.where(lane_den > 1e-12, lane_num / lane_den.clamp(min=1e-12), torch.zeros_like(lane_num))
+    max_opt_s = opt_s.max(dim=1).values
+    active = active & (max_opt_s >= 1e-12)
+
+    d_est = max_opt_s / 16.0
+    q_sc = torch.clamp(torch.round(opt_s / d_est.unsqueeze(1).clamp(min=1e-12)) - 1.0, 0.0, 15.0)
+    sm = q_sc + 1.0
+    g_num = (sm * lane_num).sum(dim=1)
+    g_den = (sm * sm * lane_den).sum(dim=1)
+    d_opt = torch.where(active & (g_den > 1e-12) & (g_num > 0.0), g_num / g_den.clamp(min=1e-12), d_est)
+    d_opt = torch.where(active, d_opt, torch.zeros_like(d_opt))
+
+    d_fp16 = d_opt.to(torch.float16)
+    d_f32 = d_fp16.to(torch.float32)
+    return d_fp16, d_f32
+
+
+def _fit_dt18s_lane_qsc_torch(w_lane_tuples, d_f32, cb, cb_norm2):
+    """
+    Dynamically pick the optimal 4-bit lane scale q_sc in {0..15} (eff_scale = d_f32 * (q+1))
+    for one 16-weight lane (4 consecutive 4D tuples) after GPTQ error propagation.
+    w_lane_tuples: (M, 4, 4) float32 on device
+    """
+    import torch
+
+    active = d_f32 > 0.0
+    dots = torch.einsum("mtd,cd->mtc", w_lane_tuples, cb).abs()  # (M, 4, 32)
+    q_grid = torch.arange(1, 17, device=w_lane_tuples.device, dtype=torch.float32)  # (16,)
+    eff_d = d_f32.unsqueeze(1) * q_grid.unsqueeze(0)  # (M, 16)
+
+    # dist2(m, q, t, c) = eff_d(m,q)^2 * norm2(c) - 2 * eff_d(m,q) * |dot(m,t,c)|
+    dist2 = (
+        (eff_d * eff_d).unsqueeze(2).unsqueeze(3) * cb_norm2.view(1, 1, 1, 32)
+        - 2.0 * eff_d.unsqueeze(2).unsqueeze(3) * dots.unsqueeze(1)
+    )  # (M, 16, 4, 32)
+    lane_err = dist2.min(dim=3).values.sum(dim=2)  # (M, 16)
+    best_q = torch.argmin(lane_err, dim=1)  # (M,) in 0..15
+    return torch.where(active, best_q, torch.zeros_like(best_q))
+
+
+def gptq_quantize_dt18s_layer(
+    W_orig,
+    H_orig,
+    Q_mat,
+    damp_percent: float = 0.01,
+    return_state: bool = False,
+):
+    """
+    Run exact Block-4D Hessian-weighted Antipodal Vector-Quantized GPTQ in the FWHT-256 domain
+    for DT18S (1.8125 bpw, 58 B / 256 weights = 32-entry signed 4D VQ + antipodal sign + 16x 4b scales).
+    """
+    import torch
+
+    M, K = W_orig.shape
+    assert K % QK_DT18S == 0, f"K={K} must be divisible by 256"
+    nb = K // QK_DT18S
+    device = W_orig.device
+
+    cb = torch.from_numpy(DT18S_CB_NP).to(device=device, dtype=torch.float32)
+    cb_norm2 = torch.from_numpy(DT18S_CB_NORM2_NP).to(device=device, dtype=torch.float32)
+
+    perm_256 = torch.arange(256, device=device).view(4, 64).T.reshape(256)
+    Q_perm = Q_mat[:, perm_256].contiguous()
+
+    W_perm = torch.matmul(W_orig.view(M, nb, 256), Q_perm).reshape(M, K).clone()
+
+    H_blk = H_orig.view(nb, 256, nb, 256).permute(0, 2, 1, 3)
+    H_perm = torch.matmul(Q_perm.T, torch.matmul(H_blk, Q_perm))
+    H_perm = H_perm.permute(0, 2, 1, 3).reshape(K, K).contiguous()
+    del H_blk
+
+    H_perm = 0.5 * (H_perm + H_perm.T)
+    diag = torch.diag(H_perm)
+    dead = diag <= 0.0
+    if dead.any():
+        H_perm[dead, dead] = 1.0
+        W_perm[:, dead] = 0.0
+
+    H_inv = _compute_cholesky_hinv(H_perm, damp_percent=damp_percent)
+    del H_perm
+
+    d_all = torch.empty((M, nb), dtype=torch.float16, device=device)
+    sc_all = torch.empty((M, nb, 16), dtype=torch.uint8, device=device)
+    sgn_all = torch.empty((M, nb, 64), dtype=torch.uint8, device=device)
+    idx_all = torch.empty((M, nb, 64), dtype=torch.uint8, device=device)
+    W_q_perm = torch.empty((M, K), dtype=torch.float32, device=device)
+
+    for b_idx in range(nb):
+        i1 = b_idx * 256
+        i2 = i1 + 256
+
+        W1 = W_perm[:, i1:i2].clone()
+        Hinv1 = H_inv[i1:i2, i1:i2]
+        Err1 = torch.zeros_like(W1)
+
+        d_fp16, d_f32 = _fit_dt18s_super_scale_torch(W1.view(M, 64, 4), cb, cb_norm2)
+        d_all[:, b_idx] = d_fp16
+        active_row = d_f32 > 0.0
+
+        W1_q = torch.empty_like(W1)
+        sc_blk = torch.zeros((M, 16), dtype=torch.uint8, device=device)
+        sgn_blk = torch.zeros((M, 64), dtype=torch.uint8, device=device)
+        idx_blk = torch.zeros((M, 64), dtype=torch.uint8, device=device)
+
+        U_diag = torch.stack([Hinv1[4 * t : 4 * t + 4, 4 * t : 4 * t + 4] for t in range(64)], dim=0)
+        U_diag_inv = torch.linalg.inv(U_diag)
+
+        # 16 lanes x 4 tuples = 64-step Block-4D Antipodal VQ-GPTQ
+        for lane in range(16):
+            t_start = 4 * lane
+            lane_c0 = 16 * lane
+            lane_c1 = lane_c0 + 16
+            q_sc = _fit_dt18s_lane_qsc_torch(W1[:, lane_c0:lane_c1].view(M, 4, 4), d_f32, cb, cb_norm2)
+            sc_blk[:, lane] = q_sc.to(torch.uint8)
+            eff_d_col = (d_f32 * (q_sc.to(torch.float32) + 1.0)).unsqueeze(1)  # (M, 1)
+
+            for dt in range(4):
+                t = t_start + dt
+                c0 = 4 * t
+                c1 = c0 + 4
+                wt = W1[:, c0:c1]  # (M, 4)
+                U_inv_t = U_diag_inv[t]  # (4, 4)
+
+                # Transform both wt and 32 centroids by U_inv_t (4x4 Hessian metric)
+                wt_u = torch.matmul(wt, U_inv_t)  # (M, 4)
+                cb_u = torch.matmul(cb, U_inv_t)  # (32, 4)
+                cb_u_n2 = (cb_u * cb_u).sum(dim=1)  # (32,)
+
+                # Antipodal distance: min over c in 0..31 and s in {+1, -1}
+                dot_u = torch.matmul(wt_u, cb_u.T)  # (M, 32)
+                dist2 = (eff_d_col * eff_d_col) * cb_u_n2.unsqueeze(0) - 2.0 * eff_d_col * dot_u.abs()
+
+                best_c = torch.argmin(dist2, dim=1)  # (M,)
+                best_dot = dot_u.gather(1, best_c.unsqueeze(1)).squeeze(1)
+                best_neg = best_dot < 0.0
+
+                best_c = torch.where(active_row, best_c, torch.zeros_like(best_c))
+                best_neg = active_row & best_neg
+                sign_f = torch.where(best_neg, -1.0, 1.0).unsqueeze(1)
+
+                qt = eff_d_col * sign_f * cb[best_c]
+                qt = torch.where(active_row.unsqueeze(1), qt, torch.zeros_like(qt))
+
+                idx_blk[:, t] = best_c.to(torch.uint8)
+                sgn_blk[:, t] = best_neg.to(torch.uint8)
+                W1_q[:, c0:c1] = qt
+
+                err_t = torch.matmul(wt - qt, U_inv_t)
+                Err1[:, c0:c1] = err_t
+                if c1 < 256:
+                    W1[:, c1:] -= torch.matmul(err_t, Hinv1[c0:c1, c1:])
+
+        sc_all[:, b_idx, :] = sc_blk
+        sgn_all[:, b_idx, :] = sgn_blk
+        idx_all[:, b_idx, :] = idx_blk
+        W_q_perm[:, i1:i2] = W1_q
+
+        if i2 < K:
+            W_perm[:, i2:] -= torch.matmul(Err1, H_inv[i1:i2, i2:])
+
+    W_deq = torch.matmul(W_q_perm.view(M, nb, 256), Q_perm.T).reshape(M, K).contiguous()
+
+    if return_state:
+        state = {
+            "d_fp16": d_all.detach().clone(),
+            "sc_u8": sc_all.detach().clone(),
+            "sgn_u8": sgn_all.detach().clone(),
+            "idx_u8": idx_all.detach().clone(),
+        }
+        return W_deq, state
+
+    packed = pack_dt18s_blocks_np(
+        d_all.cpu().numpy(),
+        sc_all.cpu().numpy(),
+        sgn_all.cpu().numpy(),
+        idx_all.cpu().numpy(),
+    )
+    return W_deq, packed
+
+
+# ---------------------------------------------------------------------------
 # Calibration Data Loader (WikiText-2)
 # ---------------------------------------------------------------------------
 def load_calibration_tokens(tokenizer, nsamples: int, seqlen: int, wiki_path: Optional[str]):
@@ -1134,6 +1481,488 @@ def load_calibration_tokens(tokenizer, nsamples: int, seqlen: int, wiki_path: Op
     samples = [enc[s : s + seqlen].unsqueeze(0) for s in starts]
     return samples
 
+
+
+
+# ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# GPU-accelerated D4PS32-GPTQ Core (Block-4D D4+1/4 Shifted Lattice + 16x4b Scales)
+# ---------------------------------------------------------------------------
+def _quantize_d4ps32_euclid_torch(X_4, cb_abs, cb_par, cb_norm2, return_meta: bool = False):
+    """
+    Exact nearest-neighbor quantization in D4 + 1/4 shifted lattice (32 shapes).
+    X_4: (N, 4) float32 normalized by effective lattice scale.
+    Returns q_4 (and optionally (best_k, b0, b1, b2, gb) as uint8 tensors).
+    """
+    import torch
+
+    N = X_4.shape[0]
+    row_idx = torch.arange(N, device=X_4.device)
+    best_err = torch.full((N,), float("inf"), dtype=torch.float32, device=X_4.device)
+    best_q = torch.empty_like(X_4)
+    if return_meta:
+        best_k_all = torch.zeros((N,), dtype=torch.long, device=X_4.device)
+        best_s_all = torch.zeros((N, 4), dtype=torch.uint8, device=X_4.device)
+        best_gb_all = torch.zeros((N,), dtype=torch.uint8, device=X_4.device)
+
+    for g_bit, g in ((0, 1.0), (1, -1.0)):
+        Z = g * X_4 + 0.25  # (N, 4)
+        neg_raw = Z < 0.0
+        s_raw = torch.where(neg_raw, -1.0, 1.0)
+        absZ = Z.abs()
+        n_neg_par = (neg_raw.sum(dim=1).to(torch.int32) & 1)
+
+        dots = torch.matmul(absZ, cb_abs.T)  # (N, 32)
+        bad = (n_neg_par.unsqueeze(1) ^ cb_par.unsqueeze(0)).bool()
+
+        prod = absZ.unsqueeze(1) * cb_abs.unsqueeze(0)  # (N, 32, 4)
+        min_val, min_idx = prod.min(dim=2)  # (N, 32)
+
+        adj_dots = dots - torch.where(bad, 2.0 * min_val, 0.0)
+        z_norm2 = (Z * Z).sum(dim=1, keepdim=True)
+        errs = z_norm2 + cb_norm2.unsqueeze(0) - 2.0 * adj_dots
+
+        e_best, k_best = errs.min(dim=1)
+
+        s_win = s_raw.clone()
+        need_flip = bad[row_idx, k_best]
+        if need_flip.any():
+            flip_rows = row_idx[need_flip]
+            flip_cols = min_idx[flip_rows, k_best[need_flip]]
+            s_win[flip_rows, flip_cols] = -s_win[flip_rows, flip_cols]
+
+        q_cand = g * (s_win * cb_abs[k_best] - 0.25)
+        better = e_best < best_err
+        best_err = torch.where(better, e_best, best_err)
+        best_q = torch.where(better.unsqueeze(1), q_cand, best_q)
+        if return_meta:
+            best_k_all = torch.where(better, k_best, best_k_all)
+            s_bits = (s_win < 0.0).to(torch.uint8)
+            best_s_all = torch.where(better.unsqueeze(1), s_bits, best_s_all)
+            best_gb_all = torch.where(better, torch.full_like(best_gb_all, g_bit), best_gb_all)
+
+    if return_meta:
+        return best_q, best_k_all.to(torch.uint8), best_s_all, best_gb_all
+    return best_q
+
+
+def gptq_quantize_d4ps32_layer(
+    W_orig,
+    H_orig,
+    Q_mat,
+    damp_percent: float = 0.01,
+) -> Tuple["torch.Tensor", bytes]:
+    """
+    Run Block-4D Hessian-compensated GPTQ in the FWHT-256 domain for D4PS32
+    (2.5625 bpw, 82 B / 256 weights = 32-shape D4+1/4 lattice + 16x 4-bit lane scales).
+
+    Strided 4D grouping (j, j+64, j+128, j+192) matches `block_d4ps32` and the
+    AVX-512 VBMI+VNNI register-resident kernel in ggml-cpu/repack.cpp.
+    """
+    import torch
+
+    M, K = W_orig.shape
+    assert K % QK_D4PS32 == 0, f"K={K} must be divisible by 256"
+    nb = K // QK_D4PS32
+    device = W_orig.device
+
+    cb_abs = torch.from_numpy(D4PS32_CB_ABS_NP).to(device=device, dtype=torch.float32)
+    cb_par = torch.from_numpy(D4PS32_CB_PAR_NP).to(device=device, dtype=torch.int32)
+    cb_norm2 = torch.from_numpy(D4PS32_CB_NORM2_NP).to(device=device, dtype=torch.float32)
+
+    # Strided 4D permutation: column 4*t + c corresponds to FWHT index t + 64*c
+    perm_256 = torch.arange(256, device=device).view(4, 64).T.reshape(256)
+    Q_perm = Q_mat[:, perm_256].contiguous()
+
+    W_perm = torch.matmul(W_orig.view(M, nb, 256), Q_perm).reshape(M, K).clone()
+
+    H_blk = H_orig.view(nb, 256, nb, 256).permute(0, 2, 1, 3)
+    H_perm = torch.matmul(Q_perm.T, torch.matmul(H_blk, Q_perm))
+    H_perm = H_perm.permute(0, 2, 1, 3).reshape(K, K).contiguous()
+    del H_blk
+
+    H_perm = 0.5 * (H_perm + H_perm.T)
+    diag = torch.diag(H_perm)
+    dead = diag <= 0.0
+    if dead.any():
+        H_perm[dead, dead] = 1.0
+        W_perm[:, dead] = 0.0
+
+    H_inv = _compute_cholesky_hinv(H_perm, damp_percent=damp_percent)
+    del H_perm
+
+    d_all = torch.empty((M, nb), dtype=torch.float16, device=device)
+    sc_all = torch.empty((M, nb, 16), dtype=torch.uint8, device=device)
+    sgn_all = torch.empty((M, nb, 4, 64), dtype=torch.uint8, device=device)
+    idx_all = torch.empty((M, nb, 64), dtype=torch.uint8, device=device)
+    W_q_perm = torch.empty((M, K), dtype=torch.float32, device=device)
+
+    for b_idx in range(nb):
+        i1 = b_idx * 256
+        i2 = i1 + 256
+
+        W1 = W_perm[:, i1:i2].clone()
+        Hinv1 = H_inv[i1:i2, i1:i2]
+        Err1 = torch.zeros_like(W1)
+
+        # Fit fp16 super-scale d_w (= d_lattice * 0.25, matching block_d4ps32.d)
+        W_sub = W1.view(M, 16, 16)
+        sub_rms = torch.sqrt(torch.mean(W_sub * W_sub, dim=2, keepdim=True))
+        max_rms = sub_rms.amax(dim=1, keepdim=True)
+        active_row = (max_rms.squeeze(2).squeeze(1) > 1e-12)
+
+        d_lat_init = (max_rms.clamp(min=1e-8) * 0.95) / 16.0
+        q_sc_init = torch.clamp(torch.round((sub_rms * 0.95) / d_lat_init), 1.0, 16.0)
+        q_init = _quantize_d4ps32_euclid_torch(
+            (W_sub / (d_lat_init * q_sc_init)).reshape(-1, 4), cb_abs, cb_par, cb_norm2
+        ).reshape(M, 16, 16)
+        opt_sub_d = (W_sub * q_init).sum(dim=2, keepdim=True) / (q_init * q_init).sum(dim=2, keepdim=True).clamp(min=1e-12)
+        d_lat_sup = opt_sub_d.abs().amax(dim=1, keepdim=True) / 16.0  # (M, 1, 1)
+        d_w_fp16 = torch.where(
+            active_row,
+            (d_lat_sup.squeeze(2).squeeze(1) * 0.25).to(torch.float16),
+            torch.zeros((M,), dtype=torch.float16, device=device),
+        )
+        d_w_f32 = d_w_fp16.to(torch.float32)  # (M,)
+        d_lat_f32 = (4.0 * d_w_f32).clamp(min=1e-12).unsqueeze(1)  # (M, 1)
+        d_all[:, b_idx] = d_w_fp16
+        active_row = d_w_f32 > 0.0
+        del W_sub, sub_rms, max_rms, d_lat_init, q_sc_init, q_init, opt_sub_d, d_lat_sup
+
+        W1_q = torch.empty_like(W1)
+        sc_blk = torch.zeros((M, 16), dtype=torch.uint8, device=device)
+        sgn_blk = torch.zeros((M, 4, 64), dtype=torch.uint8, device=device)
+        idx_blk = torch.zeros((M, 64), dtype=torch.uint8, device=device)
+
+        U_diag = torch.stack([Hinv1[4 * t : 4 * t + 4, 4 * t : 4 * t + 4] for t in range(64)], dim=0)
+        U_diag_inv = torch.linalg.inv(U_diag)
+
+        # 16 lanes x 4 tuples = 64-step Block-4D GPTQ with dynamic lane scale refitting
+        for lane in range(16):
+            t_start = 4 * lane
+            lane_c0 = 16 * lane
+            lane_c1 = lane_c0 + 16
+            W_s = W1[:, lane_c0:lane_c1]
+
+            s_rms = torch.sqrt(torch.mean(W_s * W_s, dim=1, keepdim=True)).clamp(min=1e-8)
+            q_m = torch.clamp(torch.round((s_rms * 0.95) / d_lat_f32), 1.0, 16.0)
+            q_tmp = _quantize_d4ps32_euclid_torch(
+                (W_s / (d_lat_f32 * q_m)).reshape(-1, 4), cb_abs, cb_par, cb_norm2
+            ).reshape(M, 16)
+            opt_d = (W_s * q_tmp).sum(dim=1, keepdim=True) / (q_tmp * q_tmp).sum(dim=1, keepdim=True).clamp(min=1e-12)
+            q_m = torch.clamp(torch.round(opt_d.abs() / d_lat_f32), 1.0, 16.0)
+            q_sc_u8 = torch.where(active_row, (q_m.squeeze(1) - 1.0).to(torch.uint8), torch.zeros((M,), dtype=torch.uint8, device=device))
+            sc_blk[:, lane] = q_sc_u8
+            eff_d_col = d_lat_f32 * (q_sc_u8.to(torch.float32).unsqueeze(1) + 1.0)  # (M, 1)
+            del q_tmp
+
+            for dt in range(4):
+                t = t_start + dt
+                c0 = 4 * t
+                c1 = c0 + 4
+                wt = W1[:, c0:c1]
+                U_inv_t = U_diag_inv[t]
+
+                q_norm, k_t, s_bits, gb_t = _quantize_d4ps32_euclid_torch(
+                    wt / eff_d_col, cb_abs, cb_par, cb_norm2, return_meta=True
+                )
+                qt = torch.where(active_row.unsqueeze(1), q_norm * eff_d_col, torch.zeros_like(wt))
+
+                idx_blk[:, t] = torch.where(active_row, k_t, torch.zeros_like(k_t))
+                sgn_blk[:, 0, t] = torch.where(active_row, s_bits[:, 0], torch.zeros_like(gb_t))
+                sgn_blk[:, 1, t] = torch.where(active_row, s_bits[:, 1], torch.zeros_like(gb_t))
+                sgn_blk[:, 2, t] = torch.where(active_row, s_bits[:, 2], torch.zeros_like(gb_t))
+                sgn_blk[:, 3, t] = torch.where(active_row, gb_t, torch.zeros_like(gb_t))
+                W1_q[:, c0:c1] = qt
+
+                err_t = torch.matmul(wt - qt, U_inv_t)
+                Err1[:, c0:c1] = err_t
+                if c1 < 256:
+                    W1[:, c1:] -= torch.matmul(err_t, Hinv1[c0:c1, c1:])
+
+        sc_all[:, b_idx, :] = sc_blk
+        sgn_all[:, b_idx, :, :] = sgn_blk
+        idx_all[:, b_idx, :] = idx_blk
+        W_q_perm[:, i1:i2] = W1_q
+
+        if i2 < K:
+            W_perm[:, i2:] -= torch.matmul(Err1, H_inv[i1:i2, i2:])
+
+    W_deq = torch.matmul(W_q_perm.view(M, nb, 256), Q_perm.T).reshape(M, K).contiguous()
+
+    packed = pack_d4ps32_blocks_np(
+        d_all.cpu().numpy(),
+        sc_all.cpu().numpy(),
+        sgn_all.cpu().numpy(),
+        idx_all.cpu().numpy(),
+    )
+    return W_deq, packed
+
+
+# Block-wise Output Distillation / PV-Tuning for DT18S (0 extra bits!)
+# ---------------------------------------------------------------------------
+def _set_submodule(root_mod, path: str, new_mod):
+    parts = path.split(".")
+    parent = root_mod
+    for attr in parts[:-1]:
+        parent = getattr(parent, attr)
+    setattr(parent, parts[-1], new_mod)
+
+
+def _get_submodule(root_mod, path: str):
+    cur = root_mod
+    for attr in path.split("."):
+        cur = getattr(cur, attr)
+    return cur
+
+
+def dt18s_pv_tune_layer(
+    layer,
+    named_mods: Dict[str, Tuple[object, str]],
+    states: Dict[str, dict],
+    inps: List["torch.Tensor"],
+    target_outs: List["torch.Tensor"],
+    kw_dev: dict,
+    Q_mat: "torch.Tensor",
+    pv_steps: int = 50,
+    pv_lr: float = 5e-3,
+    device=None,
+) -> Tuple[float, float, Dict[str, dict], Dict[str, np.ndarray]]:
+    """
+    Block-wise PV-Tuning for a single transformer layer quantized to DT18S (1.8125 bpw):
+      - Optimizes fp16 super-scales `d`, 4-bit lane scales `sc`, and F32 RMSNorm weights
+        with Straight-Through Estimator (STE) to minimize ||Layer_BF16(X) - Layer_DT18S(X)||^2.
+      - Periodically performs exact monotonic discrete antipodal code flips on (idx_u8, sgn_u8).
+      - Guaranteed monotonic: reverts to GPTQ init if validation MSE does not decrease.
+    """
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    cb = torch.from_numpy(DT18S_CB_NP).to(device=device, dtype=torch.float32)
+    cb_norm2 = torch.from_numpy(DT18S_CB_NORM2_NP).to(device=device, dtype=torch.float32)
+    perm_256 = torch.arange(256, device=device).view(4, 64).T.reshape(256)
+    Q_perm_T = Q_mat[:, perm_256].T.contiguous()
+
+    class DT18SPVLinear(nn.Module):
+        def __init__(self, orig_linear, st):
+            super().__init__()
+            self.M, self.K = orig_linear.weight.shape
+            self.nb = self.K // QK_DT18S
+            self.bias = orig_linear.bias
+            d_f32 = st["d_fp16"].to(device=device, dtype=torch.float32)
+            self.active_blk = d_f32 > 0.0
+            self.log_d = nn.Parameter(torch.log(d_f32.clamp(min=1e-7)))
+            self.sc_f = nn.Parameter(st["sc_u8"].to(device=device, dtype=torch.float32))
+            self.idx_u8 = st["idx_u8"].to(device=device, dtype=torch.long).clone()
+            self.sgn_u8 = st["sgn_u8"].to(device=device, dtype=torch.uint8).clone()
+            self.track_w_grad = False
+            self._last_wq = None
+
+        def build_wq_perm(self):
+            d_raw = torch.exp(self.log_d)
+            d_q = d_raw + (d_raw.to(torch.float16).to(torch.float32) - d_raw).detach()
+            d_q = torch.where(self.active_blk, d_q, torch.zeros_like(d_q))
+            sc_c = torch.clamp(self.sc_f, 0.0, 15.0)
+            sc_q = sc_c + (torch.round(sc_c) - sc_c).detach()
+            sc_per_t = (sc_q + 1.0).repeat_interleave(4, dim=2)  # (M, nb, 64)
+            sign_f = torch.where(self.sgn_u8 > 0, -1.0, 1.0)    # (M, nb, 64)
+            cb_vals = cb[self.idx_u8]                            # (M, nb, 64, 4)
+            return (d_q.unsqueeze(2) * sc_per_t * sign_f).unsqueeze(3) * cb_vals
+
+        def build_w_deq(self):
+            wq = self.build_wq_perm()
+            if self.track_w_grad:
+                wq.retain_grad()
+                self._last_wq = wq
+            return torch.matmul(wq.reshape(self.M, self.nb, 256), Q_perm_T).reshape(self.M, self.K)
+
+        def forward(self, x):
+            w = self.build_w_deq().to(x.dtype)
+            return F.linear(x, w, self.bias)
+
+        def export_state(self):
+            with torch.no_grad():
+                d_f32 = torch.where(self.active_blk, torch.exp(self.log_d), torch.zeros_like(self.log_d))
+                d_fp16 = d_f32.to(torch.float16)
+                sc_u8 = torch.round(torch.clamp(self.sc_f, 0.0, 15.0)).to(torch.uint8)
+                return {
+                    "d_fp16": d_fp16.detach().clone(),
+                    "sc_u8": sc_u8.detach().clone(),
+                    "sgn_u8": self.sgn_u8.detach().clone(),
+                    "idx_u8": self.idx_u8.detach().clone(),
+                }
+
+    # Freeze all base params in layer
+    for p in layer.parameters():
+        p.requires_grad_(False)
+
+    # Swap DT18S linear modules with DT18SPVLinear wrappers
+    orig_mods = {}
+    pv_mods = {}
+    for sub, (mod, _) in named_mods.items():
+        orig_mods[sub] = mod
+        pv_m = DT18SPVLinear(mod, states[sub]).to(device)
+        pv_mods[sub] = pv_m
+        _set_submodule(layer, sub, pv_m)
+
+    # Also allow tiny F32 RMSNorms (attn_norm & ffn_norm) to adapt safely in fp32 (preserving input dtype)
+    class F32RMSNormWrapper(nn.Module):
+        def __init__(self, orig_norm):
+            super().__init__()
+            self.weight = nn.Parameter(orig_norm.weight.detach().to(device=device, dtype=torch.float32))
+            self.eps = float(getattr(orig_norm, "variance_epsilon", getattr(orig_norm, "eps", 1e-6)))
+
+        def forward(self, x):
+            xf = x.float()
+            out = xf * torch.rsqrt(xf.pow(2).mean(-1, keepdim=True) + self.eps)
+            return (out * self.weight).to(x.dtype)
+
+    norm_mods = {}
+    orig_norm_objs = {}
+    for attr_name, gguf_suffix in [("input_layernorm", "attn_norm.weight"), ("post_attention_layernorm", "ffn_norm.weight")]:
+        if hasattr(layer, attr_name) and hasattr(getattr(layer, attr_name), "weight"):
+            orig_nm = getattr(layer, attr_name)
+            orig_norm_objs[gguf_suffix] = (attr_name, orig_nm)
+            wrap_nm = F32RMSNormWrapper(orig_nm).to(device)
+            setattr(layer, attr_name, wrap_nm)
+            norm_mods[gguf_suffix] = wrap_nm
+
+    n_samples = len(inps)
+    val_idx = np.linspace(0, n_samples - 1, min(8, n_samples), dtype=int).tolist()
+
+    def _eval_val_mse():
+        tot = 0.0
+        with torch.no_grad():
+            for vi in val_idx:
+                y = layer(inps[vi].to(device), **kw_dev)
+                if isinstance(y, tuple):
+                    y = y[0]
+                yt = target_outs[vi].to(device)
+                tot += F.mse_loss(y.float(), yt.float()).item()
+        return tot / len(val_idx)
+
+    mse_before = _eval_val_mse()
+    best_mse = mse_before
+    best_states = {sub: pv_m.export_state() for sub, pv_m in pv_mods.items()}
+    best_norms = {suf: nm.weight.detach().clone() for suf, nm in norm_mods.items()}
+
+    param_groups = [
+        {"params": [m.log_d for m in pv_mods.values()], "lr": pv_lr},
+        {"params": [m.sc_f for m in pv_mods.values()], "lr": pv_lr * 10.0},
+    ]
+    if norm_mods:
+        param_groups.append({"params": [nm.weight for nm in norm_mods.values()], "lr": pv_lr * 0.4})
+    opt = torch.optim.Adam(param_groups)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, pv_steps), eta_min=pv_lr * 0.1)
+
+    accum = 4
+    rng = np.random.default_rng(42)
+    flip_interval = max(12, pv_steps // 3)
+    code_lr = 0.25
+
+    for step in range(1, pv_steps + 1):
+        opt.zero_grad(set_to_none=True)
+        batch_ids = rng.integers(0, n_samples, size=accum).tolist()
+        for bi in batch_ids:
+            y = layer(inps[bi].to(device), **kw_dev)
+            if isinstance(y, tuple):
+                y = y[0]
+            yt = target_outs[bi].to(device)
+            loss = F.mse_loss(y.float(), yt.float()) / accum
+            loss.backward()
+        torch.nn.utils.clip_grad_norm_(
+            [p for g in param_groups for p in g["params"]], max_norm=1.0
+        )
+        opt.step()
+        sched.step()
+
+        # Periodic monotonic discrete antipodal code flip (PV-Tuning discrete step)
+        if step % flip_interval == 0 and step < pv_steps:
+            # Accumulate dL/dW_q_perm over 8 samples
+            for pv_m in pv_mods.values():
+                pv_m.track_w_grad = True
+            grad_acc = {sub: None for sub in pv_mods}
+            flip_ids = rng.integers(0, n_samples, size=8).tolist()
+            for bi in flip_ids:
+                opt.zero_grad(set_to_none=True)
+                y = layer(inps[bi].to(device), **kw_dev)
+                if isinstance(y, tuple):
+                    y = y[0]
+                yt = target_outs[bi].to(device)
+                loss = F.mse_loss(y.float(), yt.float()) / len(flip_ids)
+                loss.backward()
+                for sub, pv_m in pv_mods.items():
+                    g = pv_m._last_wq.grad.detach()
+                    grad_acc[sub] = g.clone() if grad_acc[sub] is None else (grad_acc[sub] + g)
+                    pv_m._last_wq = None
+            for pv_m in pv_mods.values():
+                pv_m.track_w_grad = False
+
+            cur_mse = _eval_val_mse()
+            saved_codes = {sub: (pv_m.idx_u8.clone(), pv_m.sgn_u8.clone()) for sub, pv_m in pv_mods.items()}
+
+            with torch.no_grad():
+                for sub, pv_m in pv_mods.items():
+                    wq = pv_m.build_wq_perm()
+                    g = grad_acc[sub]
+                    g_rms = torch.sqrt((g * g).mean()).clamp(min=1e-12)
+                    w_rms = torch.sqrt((wq * wq).mean()).clamp(min=1e-12)
+                    w_target = wq - (code_lr * (w_rms / g_rms)) * g
+
+                    d_f32 = torch.where(pv_m.active_blk, torch.exp(pv_m.log_d).to(torch.float16).to(torch.float32), torch.zeros_like(pv_m.log_d))
+                    sc_q = torch.round(torch.clamp(pv_m.sc_f, 0.0, 15.0)) + 1.0
+                    eff_d = (d_f32.unsqueeze(2) * sc_q.repeat_interleave(4, dim=2))  # (M, nb, 64)
+
+                    # Exact antipodal nearest neighbor in 4D: (M, nb, 64, 32)
+                    dots = torch.einsum("mbtd,cd->mbtc", w_target, cb)
+                    dist2 = (eff_d * eff_d).unsqueeze(3) * cb_norm2.view(1, 1, 1, 32) - 2.0 * eff_d.unsqueeze(3) * dots.abs()
+                    new_c = torch.argmin(dist2, dim=3)
+                    best_dot = dots.gather(3, new_c.unsqueeze(3)).squeeze(3)
+                    new_sgn = (best_dot < 0.0).to(torch.uint8)
+                    pv_m.idx_u8.copy_(new_c)
+                    pv_m.sgn_u8.copy_(new_sgn)
+
+            after_flip_mse = _eval_val_mse()
+            if after_flip_mse < cur_mse:
+                if after_flip_mse < best_mse:
+                    best_mse = after_flip_mse
+                    best_states = {sub: pv_m.export_state() for sub, pv_m in pv_mods.items()}
+                    best_norms = {suf: nm.weight.detach().clone() for suf, nm in norm_mods.items()}
+            else:
+                # Revert discrete flip and halve step size
+                for sub, pv_m in pv_mods.items():
+                    pv_m.idx_u8.copy_(saved_codes[sub][0])
+                    pv_m.sgn_u8.copy_(saved_codes[sub][1])
+                code_lr *= 0.5
+
+    mse_end = _eval_val_mse()
+    if mse_end < best_mse:
+        best_mse = mse_end
+        best_states = {sub: pv_m.export_state() for sub, pv_m in pv_mods.items()}
+        best_norms = {suf: nm.weight.detach().clone() for suf, nm in norm_mods.items()}
+
+    # Restore original nn.Linear modules with best dequantized weights + best norms
+    with torch.no_grad():
+        for sub, pv_m in pv_mods.items():
+            st = best_states[sub]
+            d_f32 = st["d_fp16"].to(device=device, dtype=torch.float32)
+            sc_per_t = (st["sc_u8"].to(device=device, dtype=torch.float32) + 1.0).repeat_interleave(4, dim=2)
+            sign_f = torch.where(st["sgn_u8"].to(device=device) > 0, -1.0, 1.0)
+            cb_vals = cb[st["idx_u8"].to(device=device, dtype=torch.long)]
+            wq = (d_f32.unsqueeze(2) * sc_per_t * sign_f).unsqueeze(3) * cb_vals
+            w_deq = torch.matmul(wq.reshape(pv_m.M, pv_m.nb, 256), Q_perm_T).reshape(pv_m.M, pv_m.K)
+            orig_mods[sub].weight.data.copy_(w_deq.to(orig_mods[sub].weight.dtype))
+            _set_submodule(layer, sub, orig_mods[sub])
+
+        updated_norms_np = {}
+        for suf, (attr_name, orig_nm) in orig_norm_objs.items():
+            orig_nm.weight.data.copy_(best_norms[suf].to(orig_nm.weight.dtype))
+            setattr(layer, attr_name, orig_nm)
+            if best_mse < mse_before:
+                updated_norms_np[suf] = best_norms[suf].detach().to(torch.float32).cpu().numpy()
+
+    return mse_before, best_mse, best_states, updated_norms_np
 
 # ---------------------------------------------------------------------------
 # Sequential Layer-by-Layer GPTQ Runner
@@ -1175,8 +2004,22 @@ def run_gptq_export(args) -> None:
         qk_block = QK_DT4S
         block_bytes = BLOCK_DT4S_BYTES
         quant_fn = gptq_quantize_dt4s_layer
+    elif fmt == "dt18s":
+        tag = "DT18S-GPTQ"
+        ggml_type = GGML_TYPE_DT18S
+        llama_ftype = LLAMA_FTYPE_MOSTLY_DT18S
+        qk_block = QK_DT18S
+        block_bytes = BLOCK_DT18S_BYTES
+        quant_fn = gptq_quantize_dt18s_layer
+    elif fmt == "d4ps32":
+        tag = "D4PS32-GPTQ"
+        ggml_type = GGML_TYPE_D4PS32
+        llama_ftype = LLAMA_FTYPE_MOSTLY_D4PS32
+        qk_block = QK_D4PS32
+        block_bytes = BLOCK_D4PS32_BYTES
+        quant_fn = gptq_quantize_d4ps32_layer
     else:
-        raise ValueError(f"Unsupported --format: {args.format} (use 'dt8', 'dt4', or 'dt4s')")
+        raise ValueError(f"Unsupported --format: {args.format} (use 'dt8', 'dt4', 'dt4s', 'dt18s', or 'd4ps32')")
 
     t0 = time.time()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -1345,8 +2188,42 @@ def run_gptq_export(args) -> None:
 
     kw_dev = _move_kwargs(layer_kwargs, device)
     replacements: Dict[str, Tuple[int, bytes]] = {}
+    start_layer = 0
+    ckpt_dir = args.checkpoint_dir.strip()
+    if ckpt_dir:
+        os.makedirs(ckpt_dir, exist_ok=True)
+        meta_file = os.path.join(ckpt_dir, "meta.pt")
+        legacy_file = os.path.join(ckpt_dir, "state.pt")
+        if os.path.exists(meta_file):
+            ck = torch.load(meta_file, map_location="cpu", weights_only=False)
+            start_layer = int(ck["next_layer"])
+            inps = ck["inps"]
+            for prev_l in range(start_layer):
+                lf = os.path.join(ckpt_dir, f"layer_{prev_l:02d}.pkl")
+                if os.path.exists(lf):
+                    with open(lf, "rb") as f_l:
+                        replacements.update(pickle.load(f_l))
+            if os.path.exists(legacy_file) and len(replacements) == 0:
+                lck = torch.load(legacy_file, map_location="cpu", weights_only=False)
+                replacements.update(lck["replacements"])
+            print(f"[{tag}] Resuming from checkpoint {meta_file} at Layer {start_layer + 1}/{n_layers} ({len(replacements)} tensors saved)")
+        elif os.path.exists(legacy_file):
+            ck = torch.load(legacy_file, map_location="cpu", weights_only=False)
+            start_layer = int(ck["next_layer"])
+            inps = ck["inps"]
+            replacements = ck["replacements"]
+            # Migrate legacy replacements once so future saves stay tiny and instant
+            with open(os.path.join(ckpt_dir, "legacy_repl.pkl"), "wb") as f_l:
+                pickle.dump(replacements, f_l, protocol=pickle.HIGHEST_PROTOCOL)
+            print(f"[{tag}] Resuming from legacy checkpoint {legacy_file} at Layer {start_layer + 1}/{n_layers} ({len(replacements)} tensors saved)")
+        legacy_pkl = os.path.join(ckpt_dir, "legacy_repl.pkl")
+        if os.path.exists(legacy_pkl):
+            with open(legacy_pkl, "rb") as f_l:
+                leg = pickle.load(f_l)
+            for k_leg, v_leg in leg.items():
+                replacements.setdefault(k_leg, v_leg)
 
-    for l_idx in range(n_layers):
+    for l_idx in range(start_layer, n_layers):
         tl = time.time()
         if streaming:
             _load_submodule_weights(layers[l_idx], f"model.layers.{l_idx}", device)
@@ -1389,39 +2266,83 @@ def run_gptq_export(args) -> None:
         for sub, (mod, _) in named_mods.items():
             hooks.append(mod.register_forward_hook(_make_hook(sub)))
 
+        do_pv = (fmt == "dt18s" and args.pv_steps > 0)
+        target_outs = []
         with torch.no_grad():
             for h_in in inps:
-                _ = layer(h_in.to(device), **kw_dev)
+                y_ref = layer(h_in.to(device), **kw_dev)
+                if do_pv:
+                    if isinstance(y_ref, tuple):
+                        y_ref = y_ref[0]
+                    target_outs.append(y_ref.detach().cpu())
 
         for h in hooks:
             h.remove()
 
         max_rmse = 0.0
+        pv_states = {}
+        pv_shapes = {}
         for sub, (mod, gguf_name) in named_mods.items():
             W_f32 = mod.weight.detach().to(torch.float32)
             H_f32 = hessians[sub] * (2.0 / max(1, counts[sub]))
-            W_deq, packed_bytes = quant_fn(
-                W_f32, H_f32, Q_mat, damp_percent=args.damp
-            )
+            if do_pv:
+                W_deq, st = gptq_quantize_dt18s_layer(
+                    W_f32, H_f32, Q_mat, damp_percent=args.damp, return_state=True
+                )
+                pv_states[sub] = st
+                pv_shapes[sub] = W_f32.shape
+                packed_bytes = None
+            else:
+                W_deq, packed_bytes = quant_fn(
+                    W_f32, H_f32, Q_mat, damp_percent=args.damp
+                )
             rmse = torch.sqrt(torch.mean((W_f32 - W_deq) ** 2)).item()
             if rmse > max_rmse:
                 max_rmse = rmse
             mod.weight.data.copy_(W_deq.to(mod.weight.dtype))
-            # For Llama/Mistral GGUF (arch == "llama"), llama.cpp uses interleaved RoPE
-            # on attn_q and attn_k, whereas HuggingFace stores split-half rows.
-            # Both DT8 and DT4 pack each output row independently, so permuting rows
-            # in packed form is bit-exact and matches conversion/llama.py::LlamaModel.permute().
-            if arch == "llama" and sub in ("self_attn.q_proj", "self_attn.k_proj"):
-                n_h = int(model.config.num_attention_heads) if sub == "self_attn.q_proj" else int(
-                    getattr(model.config, "num_key_value_heads", model.config.num_attention_heads)
-                )
-                M_cur, K_cur = W_f32.shape
-                row_bytes = (K_cur // qk_block) * block_bytes
-                arr = np.frombuffer(packed_bytes, dtype=np.uint8).reshape(n_h, 2, M_cur // n_h // 2, row_bytes)
-                packed_bytes = np.ascontiguousarray(arr.swapaxes(1, 2)).tobytes()
-            replacements[gguf_name] = (ggml_type, packed_bytes)
+            if not do_pv:
+                if arch == "llama" and sub in ("self_attn.q_proj", "self_attn.k_proj"):
+                    n_h = int(model.config.num_attention_heads) if sub == "self_attn.q_proj" else int(
+                        getattr(model.config, "num_key_value_heads", model.config.num_attention_heads)
+                    )
+                    M_cur, K_cur = W_f32.shape
+                    row_bytes = (K_cur // qk_block) * block_bytes
+                    arr = np.frombuffer(packed_bytes, dtype=np.uint8).reshape(n_h, 2, M_cur // n_h // 2, row_bytes)
+                    packed_bytes = np.ascontiguousarray(arr.swapaxes(1, 2)).tobytes()
+                replacements[gguf_name] = (ggml_type, packed_bytes)
             del W_f32, H_f32, W_deq
         hessians.clear()
+
+        pv_msg = ""
+        if do_pv:
+            mse_b, mse_a, best_st, upd_norms = dt18s_pv_tune_layer(
+                layer, named_mods, pv_states, inps, target_outs, kw_dev, Q_mat,
+                pv_steps=args.pv_steps, pv_lr=args.pv_lr, device=device,
+            )
+            drop_pct = 100.0 * (mse_b - mse_a) / max(mse_b, 1e-12)
+            pv_msg = f" | PV-MSE {mse_b:.5f}->{mse_a:.5f} (-{drop_pct:.1f}%)"
+            for sub, (_, gguf_name) in named_mods.items():
+                st = best_st[sub]
+                packed_bytes = pack_dt18s_blocks_np(
+                    st["d_fp16"].cpu().numpy(),
+                    st["sc_u8"].cpu().numpy(),
+                    st["sgn_u8"].cpu().numpy(),
+                    st["idx_u8"].cpu().numpy(),
+                )
+                if arch == "llama" and sub in ("self_attn.q_proj", "self_attn.k_proj"):
+                    n_h = int(model.config.num_attention_heads) if sub == "self_attn.q_proj" else int(
+                        getattr(model.config, "num_key_value_heads", model.config.num_attention_heads)
+                    )
+                    M_cur, K_cur = pv_shapes[sub]
+                    row_bytes = (K_cur // qk_block) * block_bytes
+                    arr = np.frombuffer(packed_bytes, dtype=np.uint8).reshape(n_h, 2, M_cur // n_h // 2, row_bytes)
+                    packed_bytes = np.ascontiguousarray(arr.swapaxes(1, 2)).tobytes()
+                replacements[gguf_name] = (ggml_type, packed_bytes)
+            for norm_suf, norm_arr in upd_norms.items():
+                norm_name = f"blk.{l_idx}.{norm_suf}"
+                if norm_name in gguf_tensors and gguf_tensors[norm_name]["type"] == GGML_TYPE_F32:
+                    replacements[norm_name] = (GGML_TYPE_F32, np.ascontiguousarray(norm_arr, dtype=np.float32).tobytes())
+            del target_outs, pv_states, best_st
 
         outs = []
         with torch.no_grad():
@@ -1443,8 +2364,21 @@ def run_gptq_export(args) -> None:
 
         print(
             f"  [Layer {l_idx + 1:2d}/{n_layers}] quantized {len(named_mods)} tensors "
-            f"(max weight RMSE={max_rmse:.5f}) in {time.time() - tl:.1f}s"
+            f"(max weight RMSE={max_rmse:.5f}{pv_msg}) in {time.time() - tl:.1f}s"
         )
+        if ckpt_dir:
+            layer_prefix = f"blk.{l_idx}."
+            layer_repl = {k: v for k, v in replacements.items() if k.startswith(layer_prefix)}
+            lf_tmp = os.path.join(ckpt_dir, f"layer_{l_idx:02d}.pkl.tmp")
+            lf_fin = os.path.join(ckpt_dir, f"layer_{l_idx:02d}.pkl")
+            with open(lf_tmp, "wb") as f_l:
+                pickle.dump(layer_repl, f_l, protocol=pickle.HIGHEST_PROTOCOL)
+            os.replace(lf_tmp, lf_fin)
+            if (l_idx + 1) % 4 == 0 or (l_idx + 1) == n_layers:
+                tmp_f = os.path.join(ckpt_dir, "meta.pt.tmp")
+                fin_f = os.path.join(ckpt_dir, "meta.pt")
+                torch.save({"next_layer": l_idx + 1, "inps": inps}, tmp_f)
+                os.replace(tmp_f, fin_f)
 
     print(f"[{tag}] Writing patched GGUF -> {args.out_gguf} ({len(replacements)} {fmt.upper()} tensors)...")
     write_patched_gguf(args.base_gguf, args.out_gguf, replacements, new_file_type=llama_ftype)
@@ -1454,13 +2388,13 @@ def run_gptq_export(args) -> None:
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Export DT8-GPTQ (3.625 bpw), DT4-GPTQ (2.5625 bpw), or DT4S-GPTQ (2.8125 bpw) GGUF for llama.cpp"
+        description="Export DT8-GPTQ (3.625 bpw), DT4-GPTQ (2.5625 bpw), DT4S-GPTQ (2.8125 bpw), or DT18S-GPTQ (1.8125 bpw) GGUF for llama.cpp"
     )
     parser.add_argument(
         "--format",
-        choices=["dt8", "dt4", "dt4s"],
+        choices=["dt8", "dt4", "dt4s", "dt18s", "d4ps32"],
         default="dt8",
-        help="Quantization format: 'dt8' (3.625 bpw, default), 'dt4' (2.5625 bpw), or 'dt4s' (2.8125 bpw + 16x4b scales)",
+        help="Quantization format: 'dt8' (3.625 bpw), 'dt4' (2.5625 bpw), 'dt4s' (2.8125 bpw), 'dt18s' (1.8125 bpw), or 'd4ps32' (2.5625 bpw D4+1/4 lattice)",
     )
     parser.add_argument("--hf-model", required=True, help="HuggingFace model ID or local path (e.g. Qwen/Qwen3-4B)")
     parser.add_argument("--base-gguf", required=True, help="Base GGUF file (supplies metadata, embeddings, attn_v, ffn_down, norms)")
@@ -1468,6 +2402,9 @@ def main():
     parser.add_argument("--nsamples", type=int, default=128, help="Number of calibration sequences (default: 128)")
     parser.add_argument("--seqlen", type=int, default=512, help="Calibration sequence length (default: 512)")
     parser.add_argument("--damp", type=float, default=0.01, help="GPTQ Hessian damping ratio (default: 0.01)")
+    parser.add_argument("--pv-steps", type=int, default=0, help="Block-wise PV-Tuning distillation steps per layer for dt18s (e.g. 50, default: 0 = off)")
+    parser.add_argument("--pv-lr", type=float, default=5e-3, help="Base Adam LR for PV-Tuning (default: 5e-3)")
+    parser.add_argument("--checkpoint-dir", default="", help="Optional directory to save/resume per-layer progress (prevents losing work on Colab disconnect)")
     parser.add_argument("--wiki-file", type=str, default=None, help="Optional local WikiText-2 text file")
     parser.add_argument("--quantize-down", action="store_true", help="Also quantize ffn_down (default: keep base Q4_K)")
     parser.add_argument("--quantize-v", action="store_true", help="Also quantize attn_v (default: keep base Q6_K)")
