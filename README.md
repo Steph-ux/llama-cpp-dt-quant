@@ -50,6 +50,7 @@ All formats calibrated on `wiki.train.raw` (100 chunks for `imatrix`, 128×512 f
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
 | **`DT4S-GPTQ` (v5)** | **1.70 GiB (3.64)** | **0.1008 (2.56)** | **84.98%** | **25.29 (×1.070)** | **59.79 ± 0.96 t/s** | **15.51 ± 0.69 t/s** |
 | `DT4S` (CPU imatrix) | 1.70 GiB (3.64) | 0.1548 (3.58) | 81.24% | 25.14 (×1.064) | 55.54 ± 3.83 t/s | 14.43 ± 0.97 t/s |
+| **`D4PS32-GPTQ` (v6.0)**† | **1.63 GiB (3.48)** | — | — | **25.96 (×1.098)** | **39.51 ± 0.28 t/s**† | **11.75 ± 0.10 t/s**† |
 | `DT4-GPTQ` (v4.3) | 1.63 GiB (3.48) | 0.1444 (4.54) | 82.14% | 26.07 (×1.103) | 55.75 ± 1.88 t/s | 15.37 ± 0.14 t/s |
 | `Q3_K_S` (imatrix) | 1.75 GiB (3.74) | 0.1450 (3.39) | 81.29% | 25.76 (×1.090) | 62.51 ± 1.85 t/s | 10.19 ± 0.23 t/s |
 | `Q3_K_M` (imatrix) | 1.93 GiB (4.12) | 0.0903 (2.82) | 85.84% | 24.88 (×1.053) | 50.96 ± 1.56 t/s | 9.82 ± 0.15 t/s |
@@ -57,6 +58,7 @@ All formats calibrated on `wiki.train.raw` (100 chunks for `imatrix`, 128×512 f
 | `IQ3_S` (imatrix)* | 1.76 GiB (3.77) | 0.1095 (4.56) | 83.51% | 24.62 (×1.042) | 67.72 ± 1.41 t/s | 2.91 ± 0.25 t/s |
 | `IQ3_XXS` (imatrix)* | 1.55 GiB (3.31) | 0.2042 (4.83) | 77.94% | 25.99 (×1.100) | 45.62 ± 1.90 t/s | 1.75 ± 0.06 t/s |
 
+*†`D4PS32-GPTQ` was calibrated with 64×512 samples and benchmarked at `tg128` under warm equal-thermal conditions (co-run `DT4S-GPTQ` = `38.41` `pp128` / `12.76` `tg128`).*
 *\*`IQ3_S` and `IQ3_XXS` rely on scalar grid table lookups without AVX-512 repacking on CPU; the core CPU comparison is against repacked K-quants (`Q3_K_S`, `Q3_K_M`, `Q4_K_M`).*
 
 ### 3. Multi-Model End-to-End Speed (`Qwen3-4B`, `Mistral-7B`, `Qwen4-35B-A3B`)
