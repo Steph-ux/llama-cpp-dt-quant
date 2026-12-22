@@ -1,4 +1,4 @@
-# DT8, DT4S & D4PS32-GPTQ (Release v6.0): Native Sub-3-Bit Lattice & FWHT-256 Quantization with AVX-512 VBMI+VNNI Kernels for `llama.cpp`
+# DT8, DT4S & D4PS32-GPTQ (Release v6.0.1): Native Sub-3-Bit Lattice & FWHT-256 Quantization with AVX-512 VBMI+VNNI Kernels for `llama.cpp`
 
 Native `llama.cpp` (`ggml`) CPU quantization formats built around **Fast Walsh-Hadamard Transform (FWHT-256)** incoherence processing, **shifted 4D $D_4 + \frac{1}{4}$ lattice vector quantization**, **Hessian-rotated GPTQ calibration**, **native CPU `--imatrix` support**, **8-row vertical SIMD repacking** (1:1 RAM footprint), **zero-spill AVX-512 `N=2..8` GEMM**, and **Dynamic Top-K MoE**:
 
@@ -9,11 +9,12 @@ Native `llama.cpp` (`ggml`) CPU quantization formats built around **Fast Walsh-H
 - **Research Sub-2.5-Bit Formats** (included in patch for ablation & comparison): `DT18S` (`150`, `1.8125 bpw`) and `E8PS` (`151`, `2.3125 bpw`, 8D $E_8$ lattice).
 - **Dynamic Top-K MoE** (`src/llama-graph.cpp`): Runtime expert pruning via `LLAMA_MOE_THRESH`, `LLAMA_MOE_MIN_K`, `LLAMA_MOE_MAX_K`, and `LLAMA_MOE_STATS`, leveraging `ggml`'s native `id == -1` zero-DRAM-read skip.
 
-### What's New in v6.0
+### What's New in v6.0 / v6.0.1
 - **`GGML_TYPE_D4PS32 = 152` (`2.5625 bpw`, `82 B / 256 weights`)**: Combines a 32-shape shifted 4D $D_4 + \frac{1}{4}$ lattice (5-bit shape index + 4-bit sign = 9 bits per 4D tuple, zero 6-bit unpacking overhead) with 16× 4-bit lane-aligned sub-scales in the exact same `82 B` footprint as `DT4`.
 - **Zero-GPR-stall `_kxor_mask64` AVX-512 kernel (`repack.cpp`)**: Eliminates the `ZMM → k → GPR → k` Port-5 bottleneck (`6 kmovq` removed per row), pushing `D4PS32` to **#1 fastest GEMV (`0.361 ms` on Xeon 4T `4096×4096`)** and **`39.51 ± 0.28 t/s` `pp128` / `11.75 ± 0.10 t/s` `tg128`** on Tiger Lake (`45.8 t/s` prompt / `12.3 t/s` gen in `llama-cli`).
 - **Bit-exact `dt8_gptq_exporter.py --format d4ps32`**: Full Hessian-rotated Block-4D GPTQ exporter with strided `(j, j+64, j+128, j+192)` packing verified at `max_abs_diff = 0.000e+00` against C `dequantize_row_d4ps32`.
-- **Unified single-file patch (`llama_dt_v6.0.patch`) + Windows-safe auto-upgrader (`apply_d4ps32_v8.py`)**: Clean `git apply` on fresh `llama.cpp` (`c4b6890`), or idempotent in-place upgrade on existing Windows/Linux trees with `ggml_validate_row_data` and multi-version `test-quantize-fns.cpp` support.
+- **v6.0.1 — Native CPU `--imatrix` Block-4D Cholesky GPTQ for `D4PS32` (`ggml-quants.c`)**: Replaces the `v6.0` RTN-only `quantize_d4ps32` path with full per-block Cholesky `U` + 4D GPTQ error propagation + spatial `imatrix`-weighted least-squares scale refit. Cuts weighted quantization MSE by **−21.6%** in C++ unit tests and drops **`Qwen4-35B-A3B` WikiText-2 PPL (10 chunks, `c=512`) from `11.8323` (RTN) → `10.4316 ± 0.5711`** (`21.63 GiB`, `3.35` eff. BPW, `−1.40` PPL) while keeping **`~14.5 t/s` `tg64`** (`1.92×` vs `Q4_K_M`).
+- **Unified single-file patch (`llama_dt_v6.0.1.patch`) + Windows-safe auto-upgrader (`apply_d4ps32_v8.py`)**: Clean `git apply` on fresh `llama.cpp` (`c4b6890`), or idempotent in-place upgrade on existing Windows/Linux trees with auto-detection of `dt4s_`/`dt_` helper names, `ggml_validate_row_data`, and multi-version `test-quantize-fns.cpp` support.
 
 ---
 
@@ -78,7 +79,7 @@ All formats calibrated on `wiki.train.raw` (100 chunks for `imatrix`, 128×512 f
 | Qwen4-35B-A3B (55.52B)* | **`DT8`** (`C:` NVMe) | 28.48 GiB† (15.37) | 4.41 | 27.55 ± 0.62 t/s | 9.78 ± 0.08 t/s | -22.8% active · +29.0% tg |
 | Qwen4-35B-A3B (55.52B)* | `DT4` + v4 GEMM `N=2..8` | 21.99 GiB (11.26) | 3.40 | 35.06 ± 6.06 t/s | 9.80 ± 0.25 t/s | +57.8% pp · +29.3% tg |
 | Qwen4-35B-A3B (55.52B)* | **`DT4S-imatrix`** (8/8 exps)‡ | **22.52 GiB (11.79)** | **3.48** | 21.66 ± 0.56 t/s§ | **11.22 ± 0.36 t/s§** | **-26.5% RAM · +48% tg (13.9 t/s cli)** |
-| Qwen4-35B-A3B (55.52B)* | **`D4PS32-imatrix` (v6.0)**‡ | **21.56 GiB (10.83)** | **3.34** | **28.90 ± 2.40 t/s** | **14.55 ± 1.43 t/s** | **-29.6% RAM · 1.92× tg** |
+| Qwen4-35B-A3B (55.52B)* | **`D4PS32-imatrix` (v6.0.1)**‡ | **21.63 GiB (10.90)** | **3.35** | **28.90 ± 2.40 t/s** | **14.55 ± 1.43 t/s** | **-29.4% RAM · 1.92× tg · WT2 PPL 10.43** |
 | Qwen4-35B-A3B (55.52B)* | **`DT4-fast`** (8/8 exps)‡ | **21.56 GiB (10.83)** | **3.34** | **40.39 ± 0.23 t/s** | **16.18 ± 0.09 t/s** | **+81.8% pp · 2.13× tg** |
 | Qwen4-35B-A3B (55.52B)* | **`DT4-fast` + `MAX_K=6`**‡ | **21.56 GiB (10.83)** | **3.34** | **44.93 ± 0.98 t/s** | **17.04 ± 0.31 t/s** | **2.02× pp · 2.25× tg** |
 
@@ -103,7 +104,7 @@ All formats calibrated on `wiki.train.raw` (100 chunks for `imatrix`, 128×512 f
 
 ## Package Contents
 
-- `llama_dt_v6.0.patch` — Complete unified `llama.cpp` patch (base commit `c4b6890`) adding `GGML_TYPE_DT8` (`147`), `GGML_TYPE_DT4` (`148`), `GGML_TYPE_DT4S` (`149`), `GGML_TYPE_DT18S` (`150`), `GGML_TYPE_E8PS` (`151`), and **`GGML_TYPE_D4PS32` (`152`)** with `_kxor_mask64` AVX-512 VBMI+VNNI repacked kernels, zero-spill GEMM, native `--imatrix`, `GGML_OP_MUL_MAT_ID` (MoE), `ggml_validate_row_data`, and Dynamic Top-K MoE.
+- `llama_dt_v6.0.1.patch` — Complete unified `llama.cpp` patch (base commit `c4b6890`) adding `GGML_TYPE_DT8` (`147`), `GGML_TYPE_DT4` (`148`), `GGML_TYPE_DT4S` (`149`), `GGML_TYPE_DT18S` (`150`), `GGML_TYPE_E8PS` (`151`), and **`GGML_TYPE_D4PS32` (`152`)** with `_kxor_mask64` AVX-512 VBMI+VNNI repacked kernels, zero-spill GEMM, native `--imatrix`, `GGML_OP_MUL_MAT_ID` (MoE), `ggml_validate_row_data`, and Dynamic Top-K MoE.
 - `apply_dt4s_v5.py`, `apply_dt18s_v6.py`, `apply_e8ps_v7.py`, **`apply_d4ps32_v8.py`** — Self-contained, CRLF-safe, idempotent Python patchers to incrementally upgrade any existing Windows/Linux `llama.cpp` tree (including commit `630552e`).
 - `dt8_gptq_exporter.py` — Unified GPU layer-by-layer GPTQ exporter (`--format d4ps32`, `--format dt4s`, `--format dt4`, `--format dt8`, `--format dt18s`, `--format e8ps`) with streaming `safetensors` loading (< 2 GB CPU RAM for 7B/8B/14B models), automatic interleaved RoPE row permutation for `arch == "llama"` (including GQA `attn_k`), `"Salesforce/wikitext"` calibration, opt-in `--trust-remote-code` (disabled by default), and surgical zero-dependency GGUF v3 rewriting.
 
@@ -113,7 +114,7 @@ All formats calibrated on `wiki.train.raw` (100 chunks for `imatrix`, 128×512 f
 
 ```powershell
 # Fresh llama.cpp checkout at commit c4b6890:
-git apply llama_dt_v6.0.patch
+git apply llama_dt_v6.0.1.patch
 
 # Or upgrade an existing v5.0 / v5.0.1 tree cleanly (Windows-safe):
 # python apply_dt18s_v6.py .

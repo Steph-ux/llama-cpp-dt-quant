@@ -308,14 +308,212 @@ void dequantize_row_d4ps32(const block_d4ps32 * GGML_RESTRICT x, float * GGML_RE
     }
 }
 
+static void quantize_block_d4ps32_gptq(
+    const float * GGML_RESTRICT x_blk,
+    const float * GGML_RESTRICT qw_blk,
+    block_d4ps32 * GGML_RESTRICT y_blk,
+    const float * GGML_RESTRICT U,
+    const float inv_U_all[64][4][4])
+{
+    float buf[QK_D4PS32];
+    memcpy(buf, x_blk, QK_D4PS32 * sizeof(float));
+    dt9_apply_signs_256_scalar(buf);
+    dt9_fwht_256_scalar(buf);
+
+    double sum_sq = 0.0;
+    for (int m = 0; m < QK_D4PS32; ++m) {
+        sum_sq += (double)buf[m] * (double)buf[m];
+    }
+    if (sum_sq < 1e-24) {
+        memset(y_blk, 0, sizeof(block_d4ps32));
+        return;
+    }
+
+    float u_p[QK_D4PS32];
+    for (int t = 0; t < 64; ++t) {
+        u_p[4 * t + 0] = buf[t +   0];
+        u_p[4 * t + 1] = buf[t +  64];
+        u_p[4 * t + 2] = buf[t + 128];
+        u_p[4 * t + 3] = buf[t + 192];
+    }
+
+    float d_max = 0.0f;
+    for (int m = 0; m < 16; ++m) {
+        double g_sq = 0.0;
+        for (int k = 0; k < 16; ++k) {
+            const float w = u_p[16 * m + k];
+            g_sq += (double)w * (double)w;
+        }
+        const float sc = sqrtf((float)(g_sq / 16.0)) * 0.90f;
+        if (sc > d_max) d_max = sc;
+    }
+    if (d_max < 1e-12f) {
+        memset(y_blk, 0, sizeof(block_d4ps32));
+        return;
+    }
+    const float d_raw = (d_max * 1.08f) / 16.0f;
+
+    uint8_t q_sc[16];
+    uint64_t s0 = 0, s1 = 0, s2 = 0, gm = 0, hi_bits = 0;
+    memset(y_blk->idx_lo, 0, 32);
+    float v[QK_D4PS32];
+
+    for (int m = 0; m < 16; ++m) {
+        double g_sq = 0.0;
+        for (int k = 0; k < 16; ++k) {
+            const float w = u_p[16 * m + k];
+            g_sq += (double)w * (double)w;
+        }
+        const float sc_est = sqrtf((float)(g_sq / 16.0)) * 0.90f;
+        int qi = (int)lrintf(sc_est / d_raw);
+        if (qi < 1)  qi = 1;
+        if (qi > 16) qi = 16;
+        q_sc[m] = (uint8_t)(qi - 1);
+
+        const float scale_m = d_raw * (float)qi;
+        const float inv_s = 1.0f / scale_m;
+        const float qf4 = 4.0f * (float)qi;
+
+        for (int lt = 0; lt < 4; ++lt) {
+            const int t = 4 * m + lt;
+            const int s0_i = 4 * t;
+            const float w0 = u_p[s0_i + 0];
+            const float w1 = u_p[s0_i + 1];
+            const float w2 = u_p[s0_i + 2];
+            const float w3 = u_p[s0_i + 3];
+
+            uint8_t idx = 0, b0 = 0, b1 = 0, b2 = 0, gb = 0;
+            float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
+            d4ps32_quant_group4(w0, w1, w2, w3, inv_s,
+                                &idx, &b0, &b1, &b2, &gb, &q0, &q1, &q2, &q3);
+
+            const uint64_t bit = 1ULL << t;
+            if (b0) s0 |= bit;
+            if (b1) s1 |= bit;
+            if (b2) s2 |= bit;
+            if (gb) gm |= bit;
+            if (idx & 0x10u) hi_bits |= bit;
+            if (t < 32) {
+                y_blk->idx_lo[t]      |= (uint8_t)(idx & 0x0Fu);
+            } else {
+                y_blk->idx_lo[t - 32] |= (uint8_t)((idx & 0x0Fu) << 4);
+            }
+
+            v[t +   0] = q0 * qf4;
+            v[t +  64] = q1 * qf4;
+            v[t + 128] = q2 * qf4;
+            v[t + 192] = q3 * qf4;
+
+            if (t < 63) {
+                const float d0 = w0 - q0 * scale_m;
+                const float d1 = w1 - q1 * scale_m;
+                const float d2 = w2 - q2 * scale_m;
+                const float d3 = w3 - q3 * scale_m;
+
+                const float e0 = d0 * inv_U_all[t][0][0];
+                const float e1 = d0 * inv_U_all[t][0][1] + d1 * inv_U_all[t][1][1];
+                const float e2 = d0 * inv_U_all[t][0][2] + d1 * inv_U_all[t][1][2] + d2 * inv_U_all[t][2][2];
+                const float e3 = d0 * inv_U_all[t][0][3] + d1 * inv_U_all[t][1][3] + d2 * inv_U_all[t][2][3] + d3 * inv_U_all[t][3][3];
+
+                const float * U0 = U + (s0_i + 0) * 256;
+                const float * U1 = U + (s0_i + 1) * 256;
+                const float * U2 = U + (s0_i + 2) * 256;
+                const float * U3 = U + (s0_i + 3) * 256;
+                for (int jj = s0_i + 4; jj < QK_D4PS32; ++jj) {
+                    u_p[jj] -= e0 * U0[jj] + e1 * U1[jj] + e2 * U2[jj] + e3 * U3[jj];
+                }
+            }
+        }
+    }
+
+    // Exact spatial-domain imatrix-weighted least-squares refit of d_super
+    dt9_fwht_256_scalar(v);
+    dt9_apply_signs_256_scalar(v);
+
+    double num = 0.0, den = 0.0;
+    for (int j = 0; j < QK_D4PS32; ++j) {
+        const double iw = (isfinite(qw_blk[j]) && qw_blk[j] > 0.0f) ? (double)qw_blk[j] : 0.0;
+        const double vj = (double)v[j];
+        num += iw * (double)x_blk[j] * vj;
+        den += iw * vj * vj;
+    }
+    float d_super = d_raw * 0.25f;
+    if (den > 1e-18 && num > 0.0) {
+        d_super = (float)(num / den);
+    }
+
+    y_blk->d = GGML_FP32_TO_FP16(d_super);
+    for (int m = 0; m < 8; ++m) {
+        y_blk->sc[m] = (uint8_t)((q_sc[m] & 0x0Fu) | ((q_sc[m + 8] & 0x0Fu) << 4));
+    }
+    memcpy(y_blk->sgn +  0, &s0, 8);
+    memcpy(y_blk->sgn +  8, &s1, 8);
+    memcpy(y_blk->sgn + 16, &s2, 8);
+    memcpy(y_blk->sgn + 24, &gm, 8);
+    memcpy(y_blk->idx_hi,   &hi_bits, 8);
+}
+
 size_t quantize_d4ps32(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix) {
-    GGML_UNUSED(imatrix);
     assert(n_per_row % QK_D4PS32 == 0);
     const size_t row_size = ggml_row_size(GGML_TYPE_D4PS32, n_per_row);
-    char * out = (char *)dst;
-    for (int64_t row = 0; row < nrows; ++row) {
-        quantize_row_d4ps32_ref(src + row * n_per_row, (block_d4ps32 *)(out + row * row_size), n_per_row);
+    const int64_t nb = n_per_row / QK_D4PS32;
+
+    if (!imatrix) {
+        char * out = (char *)dst;
+        for (int64_t row = 0; row < nrows; ++row) {
+            quantize_row_d4ps32_ref(src + row * n_per_row, (block_d4ps32 *)(out + row * row_size), n_per_row);
+        }
+        return (size_t)nrows * row_size;
     }
+
+    float * U = (float *) malloc(256 * 256 * sizeof(float));
+    if (!U) {
+        char * out = (char *)dst;
+        for (int64_t row = 0; row < nrows; ++row) {
+            quantize_row_d4ps32_ref(src + row * n_per_row, (block_d4ps32 *)(out + row * row_size), n_per_row);
+        }
+        return (size_t)nrows * row_size;
+    }
+
+    int perm[256];
+    for (int t = 0; t < 64; ++t) {
+        perm[4 * t + 0] = t +   0;
+        perm[4 * t + 1] = t +  64;
+        perm[4 * t + 2] = t + 128;
+        perm[4 * t + 3] = t + 192;
+    }
+
+    float inv_U_all[64][4][4];
+    float A_dummy[4][4];
+
+    for (int64_t b = 0; b < nb; ++b) {
+        const float * qw_blk = imatrix + b * QK_D4PS32;
+        const bool use_gptq = dt_build_imatrix_cholesky_256(qw_blk, perm, U);
+        if (use_gptq) {
+            for (int t = 0; t < 64; ++t) {
+                float U_tt[4][4];
+                for (int r = 0; r < 4; ++r) {
+                    for (int c = 0; c < 4; ++c) {
+                        U_tt[r][c] = (c >= r) ? U[(4 * t + r) * 256 + (4 * t + c)] : 0.0f;
+                    }
+                }
+                dt4_invert_upper_4x4(U_tt, inv_U_all[t], A_dummy);
+            }
+            for (int64_t row = 0; row < nrows; ++row) {
+                const float * x_blk = src + row * n_per_row + b * QK_D4PS32;
+                block_d4ps32 * y_blk = ((block_d4ps32 *)((char *)dst + row * row_size)) + b;
+                quantize_block_d4ps32_gptq(x_blk, qw_blk, y_blk, U, inv_U_all);
+            }
+        } else {
+            for (int64_t row = 0; row < nrows; ++row) {
+                const float * x_blk = src + row * n_per_row + b * QK_D4PS32;
+                block_d4ps32 * y_blk = ((block_d4ps32 *)((char *)dst + row * row_size)) + b;
+                quantize_row_d4ps32_ref(x_blk, y_blk, QK_D4PS32);
+            }
+        }
+    }
+
+    free(U);
     return (size_t)nrows * row_size;
 }
 """
@@ -908,6 +1106,33 @@ def main():
     ], marker="quantize_row_d4ps32_ref")
 
     # 5. ggml/src/ggml-quants.c
+    quants_c_path = os.path.join(root, "ggml/src/ggml-quants.c")
+    with open(quants_c_path, "r", encoding="utf-8") as f:
+        qc_txt = f.read()
+    old_d4ps32_q = """size_t quantize_d4ps32(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrows, int64_t n_per_row, const float * imatrix) {
+    GGML_UNUSED(imatrix);
+    assert(n_per_row % QK_D4PS32 == 0);
+    const size_t row_size = ggml_row_size(GGML_TYPE_D4PS32, n_per_row);
+    char * out = (char *)dst;
+    for (int64_t row = 0; row < nrows; ++row) {
+        quantize_row_d4ps32_ref(src + row * n_per_row, (block_d4ps32 *)(out + row * row_size), n_per_row);
+    }
+    return (size_t)nrows * row_size;
+}"""
+    chol_fn = "dt4s_build_imatrix_cholesky_256" if "dt4s_build_imatrix_cholesky_256(" in qc_txt else "dt_build_imatrix_cholesky_256"
+    inv4_fn = "dt4s_invert_upper_4x4" if "dt4s_invert_upper_4x4(" in qc_txt else "dt4_invert_upper_4x4"
+    d4ps32_quants_c_resolved = D4PS32_QUANTS_C.replace("dt_build_imatrix_cholesky_256", chol_fn).replace("dt4_invert_upper_4x4", inv4_fn)
+    if old_d4ps32_q in qc_txt and "quantize_block_d4ps32_gptq" not in qc_txt:
+        new_d4ps32_q = d4ps32_quants_c_resolved[d4ps32_quants_c_resolved.index("static void quantize_block_d4ps32_gptq("):].strip()
+        qc_txt = qc_txt.replace(old_d4ps32_q, new_d4ps32_q, 1)
+        with open(quants_c_path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(qc_txt)
+        print(f"  [UPGRADED] {quants_c_path} (native CPU --imatrix Block-4D Cholesky GPTQ for D4PS32 using {chol_fn})")
+    elif "quantize_block_d4ps32_gptq" in qc_txt and chol_fn == "dt4s_build_imatrix_cholesky_256" and "dt_build_imatrix_cholesky_256(" in qc_txt:
+        qc_txt = qc_txt.replace("dt_build_imatrix_cholesky_256(", "dt4s_build_imatrix_cholesky_256(").replace("dt4_invert_upper_4x4(", "dt4s_invert_upper_4x4(")
+        with open(quants_c_path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(qc_txt)
+        print(f"  [FIXED] {quants_c_path} (matched Windows helper names {chol_fn} / {inv4_fn})")
     quants_c = os.path.join(root, "ggml/src/ggml-quants.c")
     with open(quants_c, "r", encoding="utf-8") as f:
         txt = f.read()
