@@ -7,6 +7,7 @@ GGML_TYPE_DT8 = 147 (3.625 bpw, FWHT-256 3-bit asymmetric, 116 B / 256 weights)
   - `--format dt4s`: GGML_TYPE_DT4S = 149 (2.8125 bpw, FWHT-256 4D VQ + 16x4-bit sub-block scales, 90 B / 256 weights)
   - `--format dt18s`: GGML_TYPE_DT18S = 150 (1.8125 bpw, FWHT-256 4D Antipodal 32-entry VQ + 16x4-bit lane scales, 58 B / 256 weights)
   - `--format d4ps32`: GGML_TYPE_D4PS32 = 152 (2.5625 bpw, FWHT-256 4D D4+1/4 Shifted Lattice 32-entry VQ + 16x4-bit lane scales, 82 B / 256 weights)
+  - `--format t25s`: GGML_TYPE_T25S = 153 (2.8125 bpw, FWHT-256 2D Circular Bitshift Trellis + 16x4-bit sub-scales, 90 B / 256 weights)
 
 Calibrates a HuggingFace causal LM (e.g. Qwen/Qwen3-4B, mistralai/Mistral-7B-Instruct-v0.3)
 layer-by-layer with true Hessian-rotated GPTQ in the FWHT-256 domain (scalar GPTQ for DT8,
@@ -87,6 +88,36 @@ D4PS32_CB_ABS_NP = (
 ) * 0.25  # (32, 4) in {0.5, 1.5, 2.5}
 D4PS32_CB_PAR_NP = ((D4PS32_CB3_PAR_RAW >> 7) & 1).astype(np.int32)  # (32,) parity bit
 D4PS32_CB_NORM2_NP = np.sum(D4PS32_CB_ABS_NP * D4PS32_CB_ABS_NP, axis=1).astype(np.float32)
+
+GGML_TYPE_T25S = 153
+LLAMA_FTYPE_MOSTLY_T25S = 153
+QK_T25S = 256
+BLOCK_T25S_BYTES = 90
+T25S_LUT_SCALE = 2.845248 / 120.0
+
+# Exact 128-entry 2D int8 LUT matching T25S_LUT0_I8 / T25S_LUT1_I8 in ggml-dt9.h
+T25S_LUT0_I8 = np.array([
+      63,   31,   34,  -40,   -2,  120,    4,   79,  -28,  -23,   -4,   14,  -57,   32,  -34,   14,
+      26,  -54,   31,  -78,   36,   64,   38,   19,  -39,   -5,   18,   43,   -1,   -8,  -73,  -24,
+    -102,   57,   -8,   51,  -37,   32,   20,  -75,  -21,  -17,   68,  -42,   88,   -7,   51,   71,
+     -13,   38,   13,   45,  -39,   64,   62,  -17,  -18,   12,   92,    6,   59,    0,  107,   32,
+     -63,  -31,  -34,   40,    2, -120,   -4,  -79,   28,   23,    4,  -14,   57,  -32,   34,  -14,
+     -26,   54,  -31,   78,  -36,  -64,  -38,  -19,   39,    5,  -18,  -43,    1,    8,   73,   24,
+     102,  -57,    8,  -51,   37,  -32,  -20,   75,   21,   17,  -68,   42,  -88,    7,  -51,  -71,
+      13,  -38,  -13,  -45,   39,  -64,  -62,   17,   18,  -12,  -92,   -6,  -59,    0, -107,  -32,
+], dtype=np.int8)
+
+T25S_LUT1_I8 = np.array([
+      41,  -63, -113,   15,  -45,    5,  -19,  -12, -116,   32,  -75,   -4,   -6,   41,  -13,   25,
+      84,  -25,   41,  -24,   -2,   -8,  -31,  -38,  -53,   58,   -7,  -63,   13,  -32,   47,  -13,
+     -54,  -60,  -35,  -33,  -29,    8,  -50,   85,   20,  -62,   50,  -65,  -20,   -9,  -10,   95,
+      66,  -10,    6,   25,   40,  -31,   10,  -55,  -21,  -15,   17,  -34,   72,  -96,  -48,  -85,
+     -41,   63,  113,  -15,   45,   -5,   19,   12,  116,  -32,   75,    4,    6,  -41,   13,  -25,
+     -84,   25,  -41,   24,    2,    8,   31,   38,   53,  -58,    7,   63,  -13,   32,  -47,   13,
+      54,   60,   35,   33,   29,   -8,   50,  -85,  -20,   62,  -50,   65,   20,    9,   10,  -95,
+     -66,   10,   -6,  -25,  -40,   31,  -10,   55,   21,   15,  -17,   34,  -72,   96,   48,   85,
+], dtype=np.int8)
+
 
 # Exact 32-entry 4D Antipodal Signed Codebook matching DT18S_CB0..3 in ggml-dt9.h
 DT18S_CB_NP = np.array([
@@ -397,6 +428,55 @@ def pack_d4ps32_blocks_np(
     return out.tobytes()
 
 
+def pack_t25s_blocks_np(
+    d_fp16: np.ndarray,
+    sc_u8: np.ndarray,
+    b_lo_u8: np.ndarray,
+    hi_u8: np.ndarray,
+) -> bytes:
+    """
+    Pack quantized T25S block arrays into raw bytes matching `struct block_t25s` (90 B):
+        ggml_half d;          // 2 B  (offset 0): fp16 super-scale (max_rms)
+        uint8_t   sc[8];      // 8 B  (offset 2): 16x 4-bit sub-block scales (q+1 in 1..16)
+        uint8_t   hi_even[8]; // 8 B  (offset 10): 64-bit LE mask of bit 6 for even pairs (i=2*b)
+        uint8_t   hi_odd[8];  // 8 B  (offset 18): 64-bit LE mask of bit 6 for odd pairs (i=2*b+1)
+        uint8_t   rings[64];  // 64 B (offset 26): 8 x uint64_t LE circular rings pre-rotated left by 2 bits
+    Inputs have leading shape (M, nb) or (N_blocks,):
+        d_fp16:  float16 (...,)
+        sc_u8:   uint8   (..., 16)    values 0..15 (decoded as sc + 1 in 1..16)
+        b_lo_u8: uint8   (..., 8, 16) values 0..15 per ring c=0..7, step i=0..15
+        hi_u8:   uint8   (..., 8, 16) values 0..1  per ring c=0..7, step i=0..15
+    """
+    n_blocks = d_fp16.size
+    d_f16 = np.ascontiguousarray(d_fp16.reshape(n_blocks), dtype="<f2")
+    sc = np.ascontiguousarray(sc_u8.reshape(n_blocks, 16), dtype=np.uint8)
+    b_lo = np.ascontiguousarray(b_lo_u8.reshape(n_blocks, 8, 16), dtype=np.uint64)
+    hi = np.ascontiguousarray(hi_u8.reshape(n_blocks, 8, 16), dtype=np.uint8)
+
+    # 16x 4-bit scales: low nibbles m=0..7, high nibbles m=8..15
+    sc_packed = ((sc[:, 0:8] & np.uint8(0x0F)) | ((sc[:, 8:16] & np.uint8(0x0F)) << np.uint8(4))).astype(np.uint8)
+
+    # hi_even: j = 8*c + b, i = 2*b; hi_odd: j = 8*c + b, i = 2*b + 1
+    hi_even_bits = hi[:, :, 0::2].reshape(n_blocks, 64)
+    hi_odd_bits = hi[:, :, 1::2].reshape(n_blocks, 64)
+    hi_even_packed = np.packbits(hi_even_bits, axis=1, bitorder="little").reshape(n_blocks, 8)
+    hi_odd_packed = np.packbits(hi_odd_bits, axis=1, bitorder="little").reshape(n_blocks, 8)
+
+    # Pack 16 nibbles per ring into uint64_t and pre-rotate LEFT by 2 bits
+    shifts = (np.arange(16, dtype=np.uint64) * np.uint64(4)).reshape(1, 1, 16)
+    r_raw = np.bitwise_or.reduce((b_lo & np.uint64(0x0F)) << shifts, axis=2)  # (n_blocks, 8) uint64
+    r_rot = ((r_raw << np.uint64(2)) | (r_raw >> np.uint64(62))).astype("<u8")
+
+    out = np.empty((n_blocks, BLOCK_T25S_BYTES), dtype=np.uint8)
+    out[:, 0:2] = d_f16.view(np.uint8).reshape(n_blocks, 2)
+    out[:, 2:10] = sc_packed
+    out[:, 10:18] = hi_even_packed
+    out[:, 18:26] = hi_odd_packed
+    out[:, 26:90] = r_rot.view(np.uint8).reshape(n_blocks, 64)
+    return out.tobytes()
+
+
+
 
 # ---------------------------------------------------------------------------
 # Pure-Python GGUF v3 surgical reader / writer (zero external gguf dependency)
@@ -541,6 +621,27 @@ def parse_gguf_header(path: str):
         "tensors": tensors,
         "data_start": data_start,
     }
+
+
+
+def check_base_gguf_not_awq(base_path: str, hf_model: str, allow_awq: bool = False) -> None:
+    """Reject AWQ-scaled base GGUFs when exporting unscaled HF weights (prevents norm/scale mismatch)."""
+    if allow_awq or "awq" in (hf_model or "").lower():
+        return
+    meta = parse_gguf_header(base_path)
+    flagged = {}
+    for k, vtype, raw_val in meta["kvs"]:
+        if vtype == 8 and k in ("general.name", "general.finetune", "general.basename"):
+            val = raw_val[8:].decode("utf-8", errors="replace")
+            if "awq" in val.lower():
+                flagged[k] = val
+    if flagged:
+        raise ValueError(
+            f"Base GGUF '{base_path}' appears to be AWQ-scaled ({flagged}), while --hf-model "
+            f"'{hf_model}' is non-AWQ. Mixing AWQ-scaled LayerNorms/projections with unscaled GPTQ "
+            f"weights destroys activations (PPL > 200,000). Use a standard non-AWQ base GGUF, or "
+            f"pass --allow-awq-base to override."
+        )
 
 
 def write_patched_gguf(
@@ -1699,6 +1800,229 @@ def gptq_quantize_d4ps32_layer(
     return W_deq, packed
 
 
+# ---------------------------------------------------------------------------
+# GPU-accelerated T25S-GPTQ Core (Block-32 Cholesky LDLQ + Weighted 4-State Viterbi)
+# ---------------------------------------------------------------------------
+def _build_t25s_lut_torch(device):
+    import torch
+
+    l0 = torch.from_numpy(T25S_LUT0_I8.astype(np.float32)).to(device) * T25S_LUT_SCALE
+    l1 = torch.from_numpy(T25S_LUT1_I8.astype(np.float32)).to(device) * T25S_LUT_SCALE
+    lut = torch.zeros((4, 4, 8, 2), dtype=torch.float32, device=device)
+    for s in range(4):
+        for ns in range(4):
+            for low2 in range(4):
+                b_lo = (ns << 2) | low2
+                for hi in range(2):
+                    e = s | (b_lo << 2) | (hi << 6)
+                    c = (hi << 2) | low2
+                    lut[s, ns, c, 0] = l0[e]
+                    lut[s, ns, c, 1] = l1[e]
+    return lut
+
+
+def _viterbi_t25s_ring16_batch(x, lut_4x4x8x2, w_diag=None):
+    """
+    Exact tail-biting 4-state Viterbi on batched 32-weight rings (16 pairs).
+    x:      (B, 32) float32 normalized weights
+    w_diag: (B, 32) float32 per-coordinate Hessian diagonal importance weights
+    Returns:
+        recon:   (B, 32) float32 normalized quantized weights
+        b_lo_u8: (B, 16) uint8   4-bit nibble (cur << 2) | (c_best & 3)
+        hi_u8:   (B, 16) uint8   1-bit high index (c_best >> 2)
+    """
+    import torch
+
+    B = x.shape[0]
+    device = x.device
+    pairs = x.view(B, 16, 2)
+    w_pairs = w_diag.view(-1, 16, 2) if w_diag is not None else None
+
+    INF = 1e30
+    dp = torch.full((B, 4, 4), INF, dtype=torch.float32, device=device)
+    eye = torch.arange(4, device=device)
+    dp[:, eye, eye] = 0.0
+
+    prev_s = torch.empty((16, B, 4, 4), dtype=torch.int64, device=device)
+    best_c_all = torch.empty((16, B, 4, 4), dtype=torch.int64, device=device)
+
+    for i in range(16):
+        p = pairs[:, i, :].view(B, 1, 1, 1, 2)
+        diff = p - lut_4x4x8x2.unsqueeze(0)  # (B, 4_s, 4_ns, 8_c, 2)
+        sq = diff * diff
+        if w_pairs is not None:
+            wi = w_pairs[:, i, :].view(-1, 1, 1, 1, 2)
+            dist = (sq * wi).sum(dim=-1)
+        else:
+            dist = sq.sum(dim=-1)
+        edge_cost, edge_c = dist.min(dim=-1)  # (B, 4_s, 4_ns)
+        best_c_all[i] = edge_c
+
+        cand = dp.unsqueeze(-1) + edge_cost.unsqueeze(1)
+        dp, arg_s = cand.min(dim=2)
+        prev_s[i] = arg_s
+
+    tail_costs = dp[:, eye, eye]
+    best_st = tail_costs.argmin(dim=-1)
+
+    b_idx = torch.arange(B, device=device)
+    cur = best_st.clone()
+    recon = torch.empty((B, 16, 2), dtype=torch.float32, device=device)
+    b_lo_out = torch.empty((B, 16), dtype=torch.uint8, device=device)
+    hi_out = torch.empty((B, 16), dtype=torch.uint8, device=device)
+
+    for i in range(15, -1, -1):
+        s_prev = prev_s[i, b_idx, best_st, cur]
+        c_best = best_c_all[i, b_idx, s_prev, cur]
+        recon[:, i, :] = lut_4x4x8x2[s_prev, cur, c_best, :]
+        b_lo_out[:, i] = ((cur << 2) | (c_best & 3)).to(torch.uint8)
+        hi_out[:, i] = ((c_best >> 2) & 1).to(torch.uint8)
+        cur = s_prev
+
+    return recon.view(B, 32), b_lo_out, hi_out
+
+
+def gptq_quantize_t25s_layer(
+    W_orig,
+    H_orig,
+    Q_mat,
+    damp_percent: float = 0.01,
+) -> Tuple["torch.Tensor", bytes]:
+    """
+    Run Block-32 Cholesky LDLQ + diag(U_cc)^2-weighted Exact Tail-Biting 4-State Viterbi
+    in the FWHT-256 domain for T25S (2.8125 bpw, 90 B / 256 weights = 8 circular rings +
+    16 B hi-masks + 16x 4-bit sub-scales + fp16 super-scale).
+
+    Matches `dequantize_row_t25s` and AVX-512 VBMI+VNNI `block_t25sx8` repack bit-for-bit.
+    """
+    import torch
+
+    M, K = W_orig.shape
+    assert K % QK_T25S == 0, f"K={K} must be divisible by 256"
+    nb = K // QK_T25S
+    device = W_orig.device
+
+    lut_4x4x8x2 = _build_t25s_lut_torch(device)
+
+    # Ring-pair permutation: for c=0..7, b=0..7, j=8*c+b:
+    #   even pair (i=2*b)   -> (j+0, j+64)
+    #   odd  pair (i=2*b+1) -> (j+128, j+192)
+    # Identical to strided 4D permutation: column 4*j + q -> j + 64*q
+    perm_256 = torch.arange(256, device=device).view(4, 64).T.reshape(256)
+    Q_perm = Q_mat[:, perm_256].contiguous()
+
+    W_perm = torch.matmul(W_orig.view(M, nb, 256), Q_perm).reshape(M, K).clone()
+
+    H_blk = H_orig.view(nb, 256, nb, 256).permute(0, 2, 1, 3)
+    H_perm = torch.matmul(Q_perm.T, torch.matmul(H_blk, Q_perm))
+    H_perm = H_perm.permute(0, 2, 1, 3).reshape(K, K).contiguous()
+    del H_blk
+
+    H_perm = 0.5 * (H_perm + H_perm.T)
+    diag = torch.diag(H_perm)
+    dead = diag <= 0.0
+    if dead.any():
+        H_perm[dead, dead] = 1.0
+        W_perm[:, dead] = 0.0
+
+    damp = damp_percent * torch.mean(torch.diag(H_perm)).item()
+    damp_base = max(damp, 1e-6)
+    H_perm.diagonal().add_(damp_base)
+    L = None
+    for mult in (0.0, 1.0, 10.0, 100.0):
+        try:
+            if mult > 0.0:
+                H_perm.diagonal().add_(damp_base * mult)
+            L = torch.linalg.cholesky(H_perm)
+            break
+        except RuntimeError:
+            continue
+    if L is None:
+        H_perm.diagonal().add_(damp_base * 1000.0)
+        L = torch.linalg.cholesky(H_perm)
+    U = L.T.contiguous()  # (K, K) upper triangular, U^T @ U = H_perm
+    del H_perm, L
+    u_diag_sq = (torch.diag(U) ** 2).clamp(min=1e-12)  # (K,)
+
+    # Compute fp16 super-scale d_blk (= max_rms) and 16x 4-bit sub-scales (sc_nib + 1 in 1..16)
+    W_sub = W_perm.view(M, nb, 16, 16)
+    sub_rms = torch.sqrt(torch.mean(W_sub * W_sub, dim=-1) + 1e-12)  # (M, nb, 16)
+    max_rms = sub_rms.amax(dim=-1, keepdim=True)  # (M, nb, 1)
+    active_blk = max_rms.squeeze(-1) > 1e-12  # (M, nb)
+    d_fp16 = torch.where(
+        active_blk,
+        max_rms.squeeze(-1).to(torch.float16),
+        torch.zeros((M, nb), dtype=torch.float16, device=device),
+    )
+    d_f32 = d_fp16.to(torch.float32).unsqueeze(-1)  # (M, nb, 1)
+    active_blk = d_f32.squeeze(-1) > 0.0
+
+    q_sub = torch.clamp(torch.round((sub_rms / max_rms.clamp(min=1e-12)) * 16.0), 1.0, 16.0)
+    sc_u8 = torch.where(
+        active_blk.unsqueeze(-1),
+        (q_sub - 1.0).to(torch.uint8),
+        torch.zeros((M, nb, 16), dtype=torch.uint8, device=device),
+    )
+    eff_scale = (d_f32 * ((sc_u8.to(torch.float32) + 1.0) / 16.0)).unsqueeze(-1).expand(M, nb, 16, 16).reshape(M, K)
+
+    Q_perm_out = torch.zeros_like(W_perm)
+    E_perm = torch.zeros_like(W_perm)
+    n_rings = K // 32
+    b_lo_all = torch.zeros((M, nb, 8, 16), dtype=torch.uint8, device=device)
+    hi_all = torch.zeros((M, nb, 8, 16), dtype=torch.uint8, device=device)
+
+    for c_glob in range(n_rings - 1, -1, -1):
+        s0 = c_glob * 32
+        s1 = s0 + 32
+        if s1 < K:
+            rhs = -(E_perm[:, s1:] @ U[s0:s1, s1:].T)
+            delta = torch.linalg.solve_triangular(U[s0:s1, s0:s1], rhs.T, upper=True).T
+            target = W_perm[:, s0:s1] + delta
+        else:
+            target = W_perm[:, s0:s1]
+
+        d_ring = eff_scale[:, s0:s1].clamp(min=1e-12)  # (M, 32)
+        w_ring = u_diag_sq[s0:s1].unsqueeze(0) * (d_ring * d_ring)
+        q_norm, b_lo_r, hi_r = _viterbi_t25s_ring16_batch(target / d_ring, lut_4x4x8x2, w_diag=w_ring)
+
+        blk_idx = c_glob // 8
+        ring_idx = c_glob % 8
+        act_m = active_blk[:, blk_idx]  # (M,)
+        q_ring = torch.where(act_m.unsqueeze(1), q_norm * eff_scale[:, s0:s1], torch.zeros_like(target))
+        Q_perm_out[:, s0:s1] = q_ring
+        E_perm[:, s0:s1] = q_ring - W_perm[:, s0:s1]
+
+        b_lo_all[:, blk_idx, ring_idx, :] = torch.where(act_m.unsqueeze(1), b_lo_r, torch.zeros_like(b_lo_r))
+        hi_all[:, blk_idx, ring_idx, :] = torch.where(act_m.unsqueeze(1), hi_r, torch.zeros_like(hi_r))
+
+    del U, E_perm
+
+    # Spatial Hessian-diagonal LS refit of fp16 super-scale d per 256-block
+    Q_spatial = torch.matmul(Q_perm_out.view(M, nb, 256), Q_perm.T).reshape(M, K)
+    h_diag = torch.clamp(torch.diag(H_orig), min=1e-8).view(1, nb, 256)
+    W_sp = W_orig.view(M, nb, 256)
+    Q_sp = Q_spatial.view(M, nb, 256)
+    num = (h_diag * W_sp * Q_sp).sum(dim=-1)  # (M, nb)
+    den = (h_diag * Q_sp * Q_sp).sum(dim=-1) + 1e-12
+    ratio = torch.clamp(num / den, 0.5, 1.5)
+
+    d_new_fp16 = torch.where(
+        active_blk,
+        (d_f32.squeeze(-1) * ratio).to(torch.float16),
+        torch.zeros((M, nb), dtype=torch.float16, device=device),
+    )
+    scale_fix = (d_new_fp16.to(torch.float32) / d_f32.squeeze(-1).clamp(min=1e-12)).unsqueeze(-1)
+    W_deq = (Q_sp * scale_fix).reshape(M, K).contiguous()
+
+    packed = pack_t25s_blocks_np(
+        d_new_fp16.cpu().numpy(),
+        sc_u8.cpu().numpy(),
+        b_lo_all.cpu().numpy(),
+        hi_all.cpu().numpy(),
+    )
+    return W_deq, packed
+
+
 # Block-wise Output Distillation / PV-Tuning for DT18S (0 extra bits!)
 # ---------------------------------------------------------------------------
 def _set_submodule(root_mod, path: str, new_mod):
@@ -2018,9 +2342,17 @@ def run_gptq_export(args) -> None:
         qk_block = QK_D4PS32
         block_bytes = BLOCK_D4PS32_BYTES
         quant_fn = gptq_quantize_d4ps32_layer
+    elif fmt == "t25s":
+        tag = "T25S-GPTQ"
+        ggml_type = GGML_TYPE_T25S
+        llama_ftype = LLAMA_FTYPE_MOSTLY_T25S
+        qk_block = QK_T25S
+        block_bytes = BLOCK_T25S_BYTES
+        quant_fn = gptq_quantize_t25s_layer
     else:
-        raise ValueError(f"Unsupported --format: {args.format} (use 'dt8', 'dt4', 'dt4s', 'dt18s', or 'd4ps32')")
+        raise ValueError(f"Unsupported --format: {args.format} (use 'dt8', 'dt4', 'dt4s', 'dt18s', 'd4ps32', or 't25s')")
 
+    check_base_gguf_not_awq(args.base_gguf, args.hf_model, allow_awq=getattr(args, 'allow_awq_base', False))
     t0 = time.time()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"[{tag}] Device: {device}")
@@ -2392,9 +2724,9 @@ def main():
     )
     parser.add_argument(
         "--format",
-        choices=["dt8", "dt4", "dt4s", "dt18s", "d4ps32"],
+        choices=["dt8", "dt4", "dt4s", "dt18s", "d4ps32", "t25s"],
         default="dt8",
-        help="Quantization format: 'dt8' (3.625 bpw), 'dt4' (2.5625 bpw), 'dt4s' (2.8125 bpw), 'dt18s' (1.8125 bpw), or 'd4ps32' (2.5625 bpw D4+1/4 lattice)",
+        help="Quantization format: 'dt8' (3.625 bpw), 'dt4' (2.5625 bpw), 'dt4s' (2.8125 bpw), 'dt18s' (1.8125 bpw), 'd4ps32' (2.5625 bpw D4+1/4 lattice), or 't25s' (2.8125 bpw 2D Circular Trellis)",
     )
     parser.add_argument("--hf-model", required=True, help="HuggingFace model ID or local path (e.g. Qwen/Qwen3-4B)")
     parser.add_argument("--base-gguf", required=True, help="Base GGUF file (supplies metadata, embeddings, attn_v, ffn_down, norms)")
@@ -2409,6 +2741,7 @@ def main():
     parser.add_argument("--quantize-down", action="store_true", help="Also quantize ffn_down (default: keep base Q4_K)")
     parser.add_argument("--quantize-v", action="store_true", help="Also quantize attn_v (default: keep base Q6_K)")
     parser.add_argument("--trust-remote-code", action="store_true", help="Allow HuggingFace custom model code execution (default: False)")
+    parser.add_argument("--allow-awq-base", action="store_true", help="Allow AWQ-scaled base GGUF even when --hf-model is non-AWQ (not recommended)")
     args = parser.parse_args()
     run_gptq_export(args)
 
