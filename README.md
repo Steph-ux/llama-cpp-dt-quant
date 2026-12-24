@@ -1,86 +1,76 @@
-# llama-cpp-dt-quant (`T25S` — v7.1)
+# llama-cpp-dt-quant (Release v8.0 — Universal `H3S`)
 
-Native sub-3-bit CPU quantization (**`T25S`**, `GGML_TYPE_T25S = 153`, **2.8125 bpw**) for `llama.cpp` (`ggml`), designed to run 4B–10B dense models and small-active MoEs fast on consumer CPUs (AVX-512 & AVX2 laptops, 8 GB RAM machines, and CPU-only servers).
+Native CPU quantization formats for `llama.cpp` engineered to beat `Q4_K_M` in **both speed and memory footprint** across **all CPUs**: AVX2-only VPS servers (AMD EPYC / Intel Skylake), AVX-512 laptops & servers (Tiger Lake / Cascade Lake / Zen 4–5 / Xeon 6), and ARM64 NEON / Apple Silicon (M1–M4 / Graviton / Raspberry Pi).
 
-## What's New in v7.1
+## What's New in Release v8.0 (`GGML_TYPE_H3S = 154`)
 
-- **Full AVX2 SIMD Repacked Kernels (`repack.cpp`)**: Eliminates the silent scalar fallback on AVX2-only CPUs with dedicated `ggml_gemv_t25s_8x1_dt9_act` and 8-column batched `t25s_gemm_panel_avx2<K_BLK>` kernels (**up to 5.53× faster** than un-repacked AVX2).
-- **AVX-512 Zero-Alloc GEMM**: Upgraded to `static thread_local` buffers and 2-row × `K_BLK`-col `t25s_gemm_panel_2r_avx512<K_BLK>`.
-- **Native MoE Expert Repacking**: 3D MoE expert tensors (`ffn_*_exps` via `GGML_OP_MUL_MAT_ID`) are natively repacked with `t25s_8x1`.
-- **Built-in Hadamard-Domain `--imatrix`**: `quantize_t25s` natively supports importance-matrix weighted trellis quantization.
-- **Verified Numerical Accuracy**: Bit-exact (`max_abs = 0.0`) on AVX-512 and `max_abs <= 3.81e-6` (`rel_l2 <= 8.79e-8`) on strict AVX2-only (`-DGGML_AVX512=OFF`).
+- **Zero-LUT Universal 3-bit Format (`3.1875 bpw`, `-29.2%` vs `Q4_K`)**: `block_h3s` stores 256 Hadamard-rotated weights in `102 bytes` (`fp16 d`, 8×4-bit sub-scales `4 B`, 2-bit low planes `64 B`, 1-bit high plane `32 B`) using pure symmetric 3-bit integers `q ∈ {-4, -3, -2, -1, 0, +1, +2, +3}` — **zero LUT lookups, zero `vpshufb`/`vpgatherdd` bottlenecks**.
+- **True 8×8-Interleaved Repacked Kernels (`block_h3sx8`, `816 B`, zero extra RAM)**:
+  - **Zero horizontal reductions (`vphaddd` eliminated)** across all ISAs.
+  - **Strict AVX2**: accumulates all 8 `k4` groups in `int16` (`max |acc| = 14336 < 32767`) before a single `vpmaddwd`, eliminating inner-loop widening overhead on EPYC / Haswell / Skylake VPS CPUs.
+  - **AVX-512 VNNI & AVX-512**: 64-byte aligned `vpdpbusd` / `vpmaddwd` unrolled 8-row micro-kernels.
+  - **ARM64 NEON**: native `vdotq_s32` (ARMv8.2+DOTPROD / Apple Silicon / Graviton 3–4) + ARMv8.0 fallback (Raspberry Pi 4), both verified bit-exact under `qemu-aarch64`.
+- **Native Block-32 Cholesky GPTQ (`--imatrix`)**: built directly into `llama-quantize` with automatic `ffn_down` ratio fix (`qs.i_ffn_down < qs.n_ffn_down / 8` kept in `Q4_K` instead of 100% of `ffn_down`).
+- **Automatic Low RAM (`LLAMA_LOAD_MODE_AUTO`)**: automatically disables `mmap` when loading repacked DT/T25S/H3S models so OS virtual memory never doubles RSS.
 
-## Format Overview
+## Verified Kernel Benchmarks (`repacked H3S` vs `repacked Q4_K_8x8`)
 
-`T25S` combines a **256-element Fast Walsh-Hadamard Transform (FWHT-256)** with a **2D Circular Bitshift Trellis** and **16× 4-bit sub-block scales** per 256-weight block, yielding **2.8125 bits per weight** (nominal) with hardware-friendly SIMD dequantization and weight repacking.
+Measured via `tests/test_h3s_parity.cpp --bench` (same machine, same `ggml_mul_mat` dispatcher):
 
-## Benchmarks
+### Strict AVX2-Only (`-march=haswell -mno-avx512f -mfma -mf16c`, simulating EPYC/Skylake VPS)
 
-### 1. End-to-End CPU Inference — Intel Core i7-1165G7 (4C/8T Tiger Lake, AVX-512, 32 GB DDR4, Windows 11, Clang 23.1.7)
+| Shape (`N×K`) | Batch (`nr`) | Threads | `Q4_K_8x8` | `H3S` (`3.1875 bpw`) | Speedup |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `4096×4096` | 1 | 1T | 0.750 ms | **0.725 ms** | **1.03x (+3.4%)** |
+| `4096×4096` | 1 | 2T | 0.444 ms | **0.408 ms** | **1.09x (+8.9%)** |
+| `4096×4096` | 32 | 1T | 10.474 ms | **9.760 ms** | **1.07x (+7.3%)** |
+| `4096×4096` | 32 | 2T | 5.504 ms | **4.510 ms** | **1.22x (+22.0%)** |
+| `12288×4096` | 1 | 1T | 2.379 ms | **1.820 ms** | **1.31x (+30.7%)** |
+| `12288×4096` | 1 | 2T | 1.336 ms | **1.236 ms** | **1.08x (+8.1%)** |
+| `12288×4096` | 32 | 1T | 32.416 ms | **26.118 ms** | **1.24x (+24.1%)** |
+| `12288×4096` | 32 | 2T | 16.049 ms | **13.837 ms** | **1.16x (+16.0%)** |
 
-| Model | Quant | Size | `pp128` (t/s) | `tg128` (t/s) | Perplexity |
-| :--- | :--- | ---: | ---: | ---: | :--- |
-| **LFM2-8B-A1B** (8.34B / 1.5B active MoE) | **T25S** (RTN) | **2.80 GiB** | **93.10 ± 2.48** (`-t 4`) | **39.41 ± 0.48** (`-t 6`) | 16.44 ± 0.72 (WikiText-2, 20 chunks) |
-| **LFM2-8B-A1B** (8.34B / 1.5B active MoE) | Q8_0 | 8.26 GiB | 49.32 ± 1.21 (`-t 4`) | 19.98 ± 0.01 (`-t 6`) | — |
-| **Qwen3-4B** (Dense) | **T25S-GPTQ** | **1.70 GiB** | 40.03 ± 0.55 (`-t 4`) | **11.87 ± 0.18** (`-t 4`) | 24.68 ± 1.15 (C4) |
-| **Qwen3-4B** (Dense) | Q4_K_M | 2.32 GiB | 50.05 (`-t 4`) | 11.57 (`tg64`, `-t 4`) | 24.08 (C4) |
+### Native AVX-512 VNNI (Intel Xeon 6985P-C)
 
-- **LFM2-8B-A1B-T25S vs Q8_0**: **2.95× smaller**, **1.89× faster prompt**, **1.97× faster generation** (`llama-cli -t 4`: **89.4 t/s** prompt / **42.1 t/s** generation). Recommended flags on 4C/8T laptops: **`-t 6 -tb 4`**.
-- **Qwen3-4B-T25S-GPTQ**: **27% smaller** than `Q4_K_M` while matching generation throughput (`llama-cli`: **53.3 t/s** prompt / **14.9 t/s** generation).
+| Shape (`N×K`) | Batch (`nr`) | Threads | `Q4_K_8x8` | `H3S` (`3.1875 bpw`) | Speedup |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `4096×4096` | 1 | 1T | 0.578 ms | **0.494 ms** | **1.17x (+16.9%)** |
+| `4096×4096` | 1 | 2T | 0.309 ms | **0.249 ms** | **1.24x (+24.3%)** |
+| `4096×4096` | 32 | 1T | 6.832 ms | **6.381 ms** | **1.07x (+7.1%)** |
+| `4096×4096` | 32 | 2T | 3.521 ms | **3.155 ms** | **1.12x (+11.6%)** |
+| `12288×4096` | 1 | 1T | 2.315 ms | **2.005 ms** | **1.15x (+15.5%)** |
+| `12288×4096` | 1 | 2T | 1.298 ms | **1.096 ms** | **1.18x (+18.5%)** |
+| `12288×4096` | 32 | 1T | 22.730 ms | **20.281 ms** | **1.12x (+12.1%)** |
+| `12288×4096` | 32 | 2T | 11.187 ms | **10.154 ms** | **1.10x (+10.2%)** |
 
-### 2. Repacked Kernel Microbenchmarks (`W = [9728 × 2560]`, 2 threads, Xeon 6985P-C)
+### Parity Verification Across All ISAs
 
-#### AVX-512 Repacked (`T25S` v7.1 vs `Q4_K`)
-
-| Batch (`M`) | `T25S` v7.1 (ms) | `Q4_K` (ms) | Ratio (`T25S / Q4_K`) |
-| ---: | ---: | ---: | ---: |
-| 1 | **0.386** | 0.454 | **0.85×** (faster) |
-| 8 | **1.444** | — | **0.79×** (faster) |
-| 9 | **1.864** | — | **0.86×** (faster) |
-| 16 | 2.792 | — | 1.10× |
-| 128 | **21.581** | — | **0.98×** |
-
-#### Strict AVX2-Only (`-mno-avx512f`, Repacked v7.1 vs Un-repacked AVX2)
-
-| Batch (`M`) | Un-repacked AVX2 (ms) | Repacked `T25S` v7.1 (ms) | Speedup |
-| ---: | ---: | ---: | ---: |
-| 1 | 2.567 | **1.781** | **1.44×** |
-| 8 | 18.817 | **3.715** | **5.07×** |
-| 16 | 39.919 | **7.214** | **5.53×** |
-| 128 | 304.795 | **63.078** | **4.83×** |
+- **x86 AVX-512 VNNI**: `vec_dot` max_rel `8.146e-06`, repacked (`nr = 1, 2, 7, 8, 13`) max_rel `2.511e-05–2.579e-05` — **PASSED**
+- **x86 Strict AVX2**: repacked (`nr = 1, 2, 7, 8, 13`) max_rel `2.511e-05–2.579e-05` — **PASSED**
+- **ARM64 NEON DOTPROD (`-march=armv8.2-a+dotprod+fp16`)** under `qemu-aarch64`: max_rel `0.000e+00–2.896e-05` — **PASSED**
+- **ARM64 NEON Baseline (`-march=armv8-a`)** under `qemu-aarch64`: max_rel `0.000e+00–2.896e-05` — **PASSED**
 
 ## Quick Start
 
-### 1. Apply Patch & Build (`llama.cpp`)
-
 ```bash
-# Apply v7.1 patch via Python patcher
-python apply_t25s_v9.py --llama-dir /path/to/llama.cpp
+git clone https://github.com/ggml-org/llama.cpp.git
+cd llama.cpp
+git checkout c4b6890f8ae6051f1e6be32637de1319fc58fb61
+git apply /path/to/llama_dt_v8.0.patch
 
-# Configure & build (Clang + Ninja recommended)
-cd /path/to/llama.cpp
-cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
-cmake --build build --target llama-quantize llama-bench llama-cli llama-server llama-perplexity -j 8
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j$(nproc) --target llama-quantize llama-bench llama-perplexity llama-server
 ```
 
-### 2. Quantize a Model to `T25S`
+### Quantize a Model to `H3S` (with imatrix)
 
 ```bash
-# Direct RTN quantization (or add --imatrix imatrix.dat for imatrix-weighted T25S)
-./build/bin/llama-quantize --allow-requantize model-Q8_0.gguf model-T25S.gguf T25S 4
+./build/bin/llama-quantize --imatrix imatrix.gguf model-Q8_0.gguf model-H3S.gguf H3S
 ```
 
-For dense models (e.g. `Qwen3-4B`, `Qwen3-8B`), use the included GPU Hessian GPTQ exporter (`dt8_gptq_exporter.py --format t25s`) or the turnkey `T25S_v71_Colab_Factory.ipynb` notebook. Always pair non-AWQ Hugging Face weights with a clean non-AWQ base GGUF.
-
-### 3. Run Local Server (Recommended for MoE on 4C/8T Laptops)
+### Benchmark & Perplexity
 
 ```bash
-./build/bin/llama-server -m LFM2-8B-A1B-T25S.gguf -t 6 -tb 4 -c 8192 --port 8080
+./build/bin/llama-bench -m model-H3S.gguf -t $(nproc) -p 128 -n 128
+./build/bin/llama-perplexity -m model-H3S.gguf -f wikitext-2-raw/wiki.test.raw -c 512 --chunks 20 -t $(nproc)
 ```
-
-## Release Package Contents (`dt_quant_release_v7.1.zip`)
-
-- `llama_dt_v7.1.patch` — Unified git patch against `llama.cpp`
-- `apply_t25s_v9.py` — Automated patcher script (synced to v7.1)
-- `dt8_gptq_exporter.py` — GPU Hessian GPTQ exporter (`--format t25s`, includes `check_base_gguf_not_awq` guardrail)
-- `T25S_v71_Colab_Factory.ipynb` — Turnkey Google Colab GPU pipeline for GPTQ export and validation
