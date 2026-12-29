@@ -1,5 +1,5 @@
 diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
-index fd988ce17..7da829d3e 100644
+index fd988ce17..e14966eed 100644
 --- a/ggml/include/ggml.h
 +++ b/ggml/include/ggml.h
 @@ -261,7 +261,12 @@ extern "C" {
@@ -10,14 +10,14 @@ index fd988ce17..7da829d3e 100644
 +        GGML_TYPE_DT9_ACT = 145, // internal FWHT-256 rotated INT8 activations (for H3S/H2S)
 +        GGML_TYPE_H3S     = 154, // FWHT-256 + Zero-LUT 3-bit Symmetric + 8x4b scales (3.1875 bpw)
 +        GGML_TYPE_H2S     = 155, // FWHT-256 + Zero-LUT 2-bit Symmetric + 8x4b scales (2.1875 bpw)
-+        GGML_TYPE_H3S_64  = 156, // FWHT-64 + Zero-LUT 3-bit Symmetric + 2x4b scales (3.375 bpw)
++        GGML_TYPE_H3S_64  = 156, // FWHT-64 + Zero-LUT 3-bit Symmetric + 2x4b scales (3.500 bpw)
 +        GGML_TYPE_H64_ACT = 157, // internal FWHT-64 rotated INT8 activations (for H3S_64)
 +        GGML_TYPE_COUNT   = 158,
      };
  
      // [TAG_GGML_PREC]
 diff --git a/ggml/src/ggml-common.h b/ggml/src/ggml-common.h
-index 45fceebe2..d4885ac9e 100644
+index 45fceebe2..26681ade3 100644
 --- a/ggml/src/ggml-common.h
 +++ b/ggml/src/ggml-common.h
 @@ -299,6 +299,54 @@ typedef struct {
@@ -53,7 +53,7 @@ index 45fceebe2..d4885ac9e 100644
 +} block_h2s;
 +static_assert(sizeof(block_h2s) == 70, "wrong h2s block size/padding");
 +
-+// H3S_64: Universal Zero-LUT 3-bit Hadamard-64 + 2x4b sub-scales (3.375 bpw, 27 B / 64w)
++// H3S_64: Universal Zero-LUT 3-bit Hadamard-64 + 2x4b sub-scales (3.500 bpw, 28 B / 64w)
 +// Enables Hadamard 3-bit quantization on dimensions divisible by 64 (e.g. Gemma-4 ne0=704, 2112)
 +#define QK_H3S_64 64
 +typedef struct {
@@ -1082,7 +1082,7 @@ index a3059af2a..e9855ea50 100644
  
  void ggml_vec_dot_iq2_xxs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
-index 662439880..729e53b8c 100644
+index 662439880..ebf966b0c 100644
 --- a/ggml/src/ggml-cpu/repack.cpp
 +++ b/ggml/src/ggml-cpu/repack.cpp
 @@ -1,6 +1,8 @@
@@ -1094,21 +1094,27 @@ index 662439880..729e53b8c 100644
  #include "ggml-backend-impl.h"
  
  #include "ggml-impl.h"
-@@ -15,6 +17,13 @@
+@@ -15,6 +17,19 @@
  #include <cstring>
  #include <cassert>
  #include <cstdio>  // for GGML_ASSERT
 +#include <thread>
 +#include <vector>
 +#include <cstdlib>
++#include <atomic>
++#include <cerrno>
++#include <filesystem>
++#if !defined(_WIN32)
++#include <fcntl.h>
 +#include <sys/stat.h>
 +#include <unistd.h>
++#endif
 +#include <string>
 +#include <type_traits>
  
  #include "repack.h"
  
-@@ -352,6 +361,25 @@ template <> void ggml_quantize_mat_t<1, GGML_TYPE_Q8_K>(const float * GGML_RESTR
+@@ -352,6 +367,25 @@ template <> void ggml_quantize_mat_t<1, GGML_TYPE_Q8_K>(const float * GGML_RESTR
  }
  #endif
  
@@ -1134,15 +1140,15 @@ index 662439880..729e53b8c 100644
  template <int M, int N>
  static void ggml_gemv_q6_K_NxM_q8_K_generic_impl(int                        n,
                                                   float * GGML_RESTRICT      s,
-@@ -4236,7 +4264,1708 @@ namespace ggml::cpu::repack {
+@@ -4236,7 +4270,1708 @@ namespace ggml::cpu::repack {
  template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS>
  int repack(struct ggml_tensor *, const void *, size_t);
  
 -// TODO: generalise.
 +
-+#if defined(GGML_DT_X86_SIMD)
++#if defined(GGML_DT_X86_SIMD) || (defined(__ARM_NEON) && defined(__aarch64__))
 +// ============================================================================
-+// H2S / H3S / H3S_64 8-row AVX2 Repacking Kernels (exact 1:1 RAM footprint)
++// H2S / H3S (x86 AVX-512/AVX2 + ARM64 NEON) & H3S_64 (x86 AVX2) 8-row Repacking Kernels
 +// ============================================================================
 +struct block_h2sx8 {
 +    ggml_half d[8];           //  16 B: fp16 super-scales for rows 0..7
@@ -2500,6 +2506,11 @@ index 662439880..729e53b8c 100644
 +    return repack_h3s_to_h3s_8(t, data, data_size);
 +}
 +
++template <> int repack<block_h2s, 1, 8>(struct ggml_tensor * t, const void * data, size_t data_size) {
++    return repack_h2s_to_h2s_8(t, data, data_size);
++}
++
++#if defined(GGML_DT_X86_SIMD)
 +// ============================================================================
 +// H3S_64 (GGML_TYPE_H3S_64): 8-row Interleaved Zero-LUT 3-bit Hadamard-64 AVX2
 +// ============================================================================
@@ -2830,31 +2841,28 @@ index 662439880..729e53b8c 100644
 +#endif
 +}
 +
-+template <> int repack<block_h2s, 1, 8>(struct ggml_tensor * t, const void * data, size_t data_size) {
-+    return repack_h2s_to_h2s_8(t, data, data_size);
-+}
 +template <> int repack<block_h3s_64, 1, 8>(struct ggml_tensor * t, const void * data, size_t data_size) {
 +    return repack_h3s64_to_h3s64_8(t, data, data_size);
 +}
-+
-+
-+
-+#endif // GGML_DT_X86_SIMD (H2S / H3S / H3S_64 repack)
++#endif // GGML_DT_X86_SIMD (H3S_64 repack)
++#endif // GGML_DT_X86_SIMD || ARM64 NEON (H2S / H3S repack)
 +
  template <> int repack<block_q1_0, 4, 4>(struct ggml_tensor * t, const void * data, size_t data_size) {
      return repack_q1_0_to_q1_0_4_bl(t, 4, data, data_size);
  }
-@@ -4371,6 +6100,18 @@ void gemv<block_q2_K, 8, 8, GGML_TYPE_Q8_K>(int          n,
+@@ -4371,6 +6106,20 @@ void gemv<block_q2_K, 8, 8, GGML_TYPE_Q8_K>(int          n,
      ggml_gemv_q2_K_8x8_q8_K(n, s, bs, vx, vy, nr, nc);
  }
  
-+#if defined(GGML_DT_X86_SIMD)
++#if defined(GGML_DT_X86_SIMD) || (defined(__ARM_NEON) && defined(__aarch64__))
 +template <> void gemv<block_h3s, 1, 8, GGML_TYPE_DT9_ACT>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
 +    ggml_gemv_h3s_8x1_dt9_act(n, s, bs, vx, vy, nr, nc);
 +}
 +template <> void gemv<block_h2s, 1, 8, GGML_TYPE_DT9_ACT>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
 +    ggml_gemv_h2s_8x1_dt9_act(n, s, bs, vx, vy, nr, nc);
 +}
++#endif
++#if defined(GGML_DT_X86_SIMD)
 +template <> void gemv<block_h3s_64, 1, 8, GGML_TYPE_H64_ACT>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
 +    ggml_gemv_h3s64_8x1_h64_act(n, s, bs, vx, vy, nr, nc);
 +}
@@ -2863,17 +2871,19 @@ index 662439880..729e53b8c 100644
  template <> void gemv<block_q4_K, 4, 8, GGML_TYPE_Q8_K>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
      ggml_gemv_q4_K_8x4_q8_K(n, s, bs, vx, vy, nr, nc);
  }
-@@ -4476,6 +6217,18 @@ template <> void gemm<block_q2_K, 8, 8, GGML_TYPE_Q8_K>(int n, float * s, size_t
+@@ -4476,6 +6225,20 @@ template <> void gemm<block_q2_K, 8, 8, GGML_TYPE_Q8_K>(int n, float * s, size_t
      ggml_gemm_q2_K_8x8_q8_K(n, s, bs, vx, vy, nr, nc);
  }
  
-+#if defined(GGML_DT_X86_SIMD)
++#if defined(GGML_DT_X86_SIMD) || (defined(__ARM_NEON) && defined(__aarch64__))
 +template <> void gemm<block_h3s, 1, 8, GGML_TYPE_DT9_ACT>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
 +    ggml_gemm_h3s_8x1_dt9_act(n, s, bs, vx, vy, nr, nc);
 +}
 +template <> void gemm<block_h2s, 1, 8, GGML_TYPE_DT9_ACT>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
 +    ggml_gemm_h2s_8x1_dt9_act(n, s, bs, vx, vy, nr, nc);
 +}
++#endif
++#if defined(GGML_DT_X86_SIMD)
 +template <> void gemm<block_h3s_64, 1, 8, GGML_TYPE_H64_ACT>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
 +    ggml_gemm_h3s64_8x1_h64_act(n, s, bs, vx, vy, nr, nc);
 +}
@@ -2882,7 +2892,7 @@ index 662439880..729e53b8c 100644
  template <> void gemm<block_q4_K, 4, 8, GGML_TYPE_Q8_K>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
      ggml_gemm_q4_K_8x4_q8_K(n, s, bs, vx, vy, nr, nc);
  }
-@@ -4551,6 +6304,7 @@ class tensor_traits_base : public ggml::cpu::tensor_traits {
+@@ -4551,6 +6314,7 @@ class tensor_traits_base : public ggml::cpu::tensor_traits {
      virtual int repack(struct ggml_tensor * t, const void * data, size_t data_size) = 0;
  };
  
@@ -2890,7 +2900,7 @@ index 662439880..729e53b8c 100644
  template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PARAM_TYPE> class tensor_traits : public tensor_traits_base {
  
      bool work_size(int /* n_threads */, const struct ggml_tensor * op, size_t & size) override {
-@@ -4833,13 +6587,14 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4833,13 +6597,14 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
          auto * matrix_row_counts = (int64_t *) (wdata_src1_end);                                        // [n_as]
          struct mmid_row_mapping * matrix_rows = (struct mmid_row_mapping *) (matrix_row_counts + n_as); // [n_as][ne12]
  
@@ -2912,7 +2922,7 @@ index 662439880..729e53b8c 100644
          }
  
  #define MMID_MATRIX_ROW(row_id, i1) matrix_rows[(row_id) * ne12 + (i1)]
-@@ -4896,22 +6651,61 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4896,22 +6661,61 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
                  return;
              }
  
@@ -2941,8 +2951,7 @@ index 662439880..729e53b8c 100644
 +                                wdata + (i11 * nbw1 + i12 * nbw2),
 +                                nbw1);
 +                }
- 
--                const int id = row_mapping.i1;  // selected expert index
++
 +                gemm<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(
 +                    ne00, mmid_dst_pack.data(), (size_t)ncols_chunk,
 +                    src0_cur + src0_cur_start * nb01, mmid_src1_pack.data(),
@@ -2959,7 +2968,8 @@ index 662439880..729e53b8c 100644
 +            } else {
 +                for (int ir1 = 0; ir1 < nr1; ir1++) {
 +                    struct mmid_row_mapping row_mapping = MMID_MATRIX_ROW(cur_a, ir1);
-+
+ 
+-                const int id = row_mapping.i1;  // selected expert index
 +                    const int id = row_mapping.i1;  // selected expert index
  
 -                const int64_t i11 = id % ne11;
@@ -2985,7 +2995,7 @@ index 662439880..729e53b8c 100644
              }
          }
  #undef MMID_MATRIX_ROW
-@@ -4924,9 +6718,784 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4924,9 +6728,929 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
      }
  };
  
@@ -2993,7 +3003,7 @@ index 662439880..729e53b8c 100644
 +// ============================================================================
 +// v11.1: In-Place 0-Extra-RAM Col-Major H3S for 3D MoE ffn_down_exps Zero-Skip
 +// - AVX2 FWHT-256 + AVX2 signs + fast AVX2 H3S block packer (~10x faster cold load)
-+// - Content-hashed sidecar cache (/var/tmp/llama_dt_cm3d, LLAMA_DT_COLMAJOR_CACHE=0 to disable) -> < 2-3s warm load!
++// - Hardened content-hashed sidecar cache ($XDG_CACHE_HOME/llama_dt_cm3d or /tmp/llama_dt_cm3d_<uid>, 0700, O_NOFOLLOW, CM3D v1 header) -> < 2-3s warm load!
 +// - Decode (n_tok <= 8): exact zero-skip per (m, s, b)
 +// - Prefill (n_tok > 8): Expert-Major Multi-Token Sparse AXPY (decodes block_h3s ONCE in YMM across all active tokens!)
 +// ============================================================================
@@ -3362,24 +3372,113 @@ index 662439880..729e53b8c 100644
 +}
 +#endif
 +
++struct dt_cm3d_cache_header {
++    char     magic[4];      // "CM3D"
++    uint32_t version;       // 1
++    uint64_t hash64;        // full-tensor content hash
++    uint64_t payload_bytes; // exact payload size in bytes
++};
++static_assert(sizeof(dt_cm3d_cache_header) == 24, "dt_cm3d_cache_header must be 24 bytes");
++
 +static inline uint64_t dt_hash_tensor_content(const struct ggml_tensor * t, const void * data, size_t data_size) {
 +    uint64_t h = 14695981039346656037ULL;
 +    auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ULL; };
-+    mix(0x763131315f636d33ULL);
-+    mix((uint64_t)t->ne[0]); mix((uint64_t)t->ne[1]); mix((uint64_t)t->ne[2]); mix((uint64_t)data_size);
++    mix(0x763131335f636d33ULL);
++    mix((uint64_t)t->type);
++    mix((uint64_t)t->ne[0]);
++    mix((uint64_t)t->ne[1]);
++    mix((uint64_t)t->ne[2]);
++    mix((uint64_t)t->ne[3]);
++    mix((uint64_t)data_size);
 +    const uint8_t * p = (const uint8_t *)data;
 +    const size_t n_words = data_size / 8;
-+    if (n_words > 0) {
-+        const size_t n_samples = 64;
-+        for (size_t s = 0; s < n_samples; ++s) {
-+            const size_t idx = (s * (n_words - 1)) / (n_samples - 1);
-+            uint64_t w = 0;
-+            std::memcpy(&w, p + idx * 8, 8);
-+            mix(w);
-+        }
++    for (size_t i = 0; i < n_words; ++i) {
++        uint64_t w = 0;
++        std::memcpy(&w, p + i * 8, 8);
++        mix(w);
 +    }
++    for (size_t i = n_words * 8; i < data_size; ++i) {
++        mix((uint64_t)p[i]);
++    }
++    // Final avalanche
++    h ^= h >> 33;
++    h *= 0xff51afd7ed558ccdULL;
++    h ^= h >> 33;
++    h *= 0xc4ceb9fe1a85ec53ULL;
++    h ^= h >> 33;
 +    return h;
 +}
++
++static inline std::string dt_resolve_cm3d_cache_dir(const char * cache_env) {
++    if (cache_env && cache_env[0] != '\0' && !(cache_env[0] == '1' && cache_env[1] == '\0')) {
++        return std::string(cache_env);
++    }
++    const char * xdg = std::getenv("XDG_CACHE_HOME");
++    if (xdg && xdg[0] != '\0') {
++        return std::string(xdg) + "/llama_dt_cm3d";
++    }
++#if !defined(_WIN32)
++    return "/tmp/llama_dt_cm3d_" + std::to_string((unsigned long long)geteuid());
++#else
++    const char * tmp = std::getenv("TEMP");
++    return (tmp && tmp[0] != '\0') ? (std::string(tmp) + "/llama_dt_cm3d") : std::string("./llama_dt_cm3d");
++#endif
++}
++
++static inline bool dt_ensure_secure_cache_dir(const std::string & dir) {
++    if (dir.empty()) return false;
++#if !defined(_WIN32)
++    std::error_code ec;
++    std::filesystem::create_directories(dir, ec);
++    struct stat st;
++    if (lstat(dir.c_str(), &st) != 0) {
++        return false;
++    }
++    if (!S_ISDIR(st.st_mode)) {
++        return false; // refuse symlinks or non-directories
++    }
++    if (st.st_uid != geteuid()) {
++        return false; // refuse directories owned by another user
++    }
++    chmod(dir.c_str(), 0700);
++    return true;
++#else
++    std::error_code ec;
++    std::filesystem::create_directories(dir, ec);
++    return !ec;
++#endif
++}
++
++#if !defined(_WIN32)
++static inline bool dt_read_all_fd(int fd, void * dst, size_t nbytes) {
++    uint8_t * p = (uint8_t *)dst;
++    size_t done = 0;
++    while (done < nbytes) {
++        ssize_t r = read(fd, p + done, nbytes - done);
++        if (r < 0) {
++            if (errno == EINTR) continue;
++            return false;
++        }
++        if (r == 0) return false;
++        done += (size_t)r;
++    }
++    return true;
++}
++
++static inline bool dt_write_all_fd(int fd, const void * src, size_t nbytes) {
++    const uint8_t * p = (const uint8_t *)src;
++    size_t done = 0;
++    while (done < nbytes) {
++        ssize_t w = write(fd, p + done, nbytes - done);
++        if (w < 0) {
++            if (errno == EINTR) continue;
++            return false;
++        }
++        done += (size_t)w;
++    }
++    return true;
++}
++#endif
 +
 +class tensor_traits_h3s_colmajor_3d : public tensor_traits_base {
 +  public:
@@ -3642,31 +3741,62 @@ index 662439880..729e53b8c 100644
 +        const size_t expected = (size_t)n_exp * (size_t)n_embd * (size_t)nb_ff * sizeof(block_h3s);
 +        GGML_ASSERT(data_size == expected);
 +
-+        // 1. Check content-hashed sidecar cache (< 2-3s warm load, 0 extra RAM!)
++        // 1. Check hardened content-hashed sidecar cache (< 2-3s warm load, 0 extra RAM!)
 +        const char * cache_env = std::getenv("LLAMA_DT_COLMAJOR_CACHE");
-+        const bool use_cache = !(cache_env && cache_env[0] == '0' && cache_env[1] == '\0');
++        bool use_cache = !(cache_env && cache_env[0] == '0' && cache_env[1] == '\0');
++        uint64_t content_hash = 0;
 +        std::string cache_path;
 +        if (use_cache) {
-+            const char * cache_dir = (cache_env && cache_env[0] != '\0') ? cache_env : "/var/tmp/llama_dt_cm3d";
-+            mkdir(cache_dir, 0755);
-+            const uint64_t h = dt_hash_tensor_content(t, data, data_size);
-+            char fname[128];
-+            std::snprintf(fname, sizeof(fname), "/cm3d_%016llx.bin", (unsigned long long)h);
-+            cache_path = std::string(cache_dir) + fname;
-+            FILE * fp = std::fopen(cache_path.c_str(), "rb");
-+            if (fp) {
-+                std::fseek(fp, 0, SEEK_END);
-+                long fsz = std::ftell(fp);
-+                if (fsz == (long)data_size) {
-+                    std::fseek(fp, 0, SEEK_SET);
-+                    size_t nread = std::fread(t->data, 1, data_size, fp);
-+                    std::fclose(fp);
-+                    if (nread == data_size) {
++            const std::string cache_dir = dt_resolve_cm3d_cache_dir(cache_env);
++            if (!dt_ensure_secure_cache_dir(cache_dir)) {
++                use_cache = false;
++            } else {
++                content_hash = dt_hash_tensor_content(t, data, data_size);
++                char fname[128];
++                std::snprintf(fname, sizeof(fname), "/cm3d_%016llx.bin", (unsigned long long)content_hash);
++                cache_path = cache_dir + fname;
++                const uint64_t expected_file_size = (uint64_t)sizeof(dt_cm3d_cache_header) + (uint64_t)data_size;
++#if !defined(_WIN32)
++                int fd = open(cache_path.c_str(), O_RDONLY | O_NOFOLLOW);
++                if (fd >= 0) {
++                    struct stat st;
++                    bool ok = false;
++                    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && (uint64_t)st.st_size == expected_file_size) {
++                        dt_cm3d_cache_header hdr;
++                        if (dt_read_all_fd(fd, &hdr, sizeof(hdr)) &&
++                            std::memcmp(hdr.magic, "CM3D", 4) == 0 &&
++                            hdr.version == 1u &&
++                            hdr.hash64 == content_hash &&
++                            hdr.payload_bytes == (uint64_t)data_size &&
++                            dt_read_all_fd(fd, t->data, data_size)) {
++                            ok = true;
++                        }
++                    }
++                    close(fd);
++                    if (ok) {
 +                        return 0;
 +                    }
-+                } else {
-+                    std::fclose(fp);
 +                }
++#else
++                std::error_code fsec;
++                const uint64_t fsz = (uint64_t)std::filesystem::file_size(cache_path, fsec);
++                if (!fsec && fsz == expected_file_size) {
++                    FILE * fp = std::fopen(cache_path.c_str(), "rb");
++                    if (fp) {
++                        dt_cm3d_cache_header hdr;
++                        const bool hdr_ok = (std::fread(&hdr, 1, sizeof(hdr), fp) == sizeof(hdr)) &&
++                                            std::memcmp(hdr.magic, "CM3D", 4) == 0 &&
++                                            hdr.version == 1u &&
++                                            hdr.hash64 == content_hash &&
++                                            hdr.payload_bytes == (uint64_t)data_size;
++                        const bool body_ok = hdr_ok && (std::fread(t->data, 1, data_size, fp) == data_size);
++                        std::fclose(fp);
++                        if (body_ok) {
++                            return 0;
++                        }
++                    }
++                }
++#endif
 +            }
 +        }
 +
@@ -3716,19 +3846,44 @@ index 662439880..729e53b8c 100644
 +        }
 +        for (auto & th : pool) th.join();
 +
-+        // 3. Persist sidecar cache atomically for < 2-3s future loads
++        // 3. Persist sidecar cache atomically with binary CM3D header for < 2-3s future loads
 +        if (use_cache && !cache_path.empty()) {
-+            std::string tmp_path = cache_path + ".tmp." + std::to_string((long)getpid());
++            static std::atomic<uint64_t> g_tmp_seq{0};
++            const uint64_t seq = g_tmp_seq.fetch_add(1, std::memory_order_relaxed);
++            dt_cm3d_cache_header hdr;
++            std::memcpy(hdr.magic, "CM3D", 4);
++            hdr.version       = 1u;
++            hdr.hash64        = content_hash;
++            hdr.payload_bytes = (uint64_t)data_size;
++#if !defined(_WIN32)
++            std::string tmp_path = cache_path + ".tmp." + std::to_string((unsigned long long)getpid()) + "." + std::to_string((unsigned long long)seq);
++            int fd = open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
++            if (fd >= 0) {
++                const bool ok = dt_write_all_fd(fd, &hdr, sizeof(hdr)) &&
++                                dt_write_all_fd(fd, t->data, data_size);
++                const int crc = close(fd);
++                if (ok && crc == 0) {
++                    if (std::rename(tmp_path.c_str(), cache_path.c_str()) != 0) {
++                        unlink(tmp_path.c_str());
++                    }
++                } else {
++                    unlink(tmp_path.c_str());
++                }
++            }
++#else
++            std::string tmp_path = cache_path + ".tmp." + std::to_string((unsigned long long)seq);
 +            FILE * fp = std::fopen(tmp_path.c_str(), "wb");
 +            if (fp) {
-+                size_t nw = std::fwrite(t->data, 1, data_size, fp);
++                const bool ok = (std::fwrite(&hdr, 1, sizeof(hdr), fp) == sizeof(hdr)) &&
++                                (std::fwrite(t->data, 1, data_size, fp) == data_size);
 +                std::fclose(fp);
-+                if (nw == data_size) {
++                if (ok) {
 +                    std::rename(tmp_path.c_str(), cache_path.c_str());
 +                } else {
 +                    std::remove(tmp_path.c_str());
 +                }
 +            }
++#endif
 +        }
 +
 +        return 0;
@@ -3770,7 +3925,7 @@ index 662439880..729e53b8c 100644
      // instance for Q1_0
      static const ggml::cpu::repack::tensor_traits<block_q1_0, 4, 4, GGML_TYPE_Q8_0> q1_0_4x4_q8_0;
      static const ggml::cpu::repack::tensor_traits<block_q1_0, 8, 4, GGML_TYPE_Q8_0> q1_0_4x8_q8_0;
-@@ -4959,6 +7528,24 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
+@@ -4959,6 +7683,25 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
      static const ggml::cpu::repack::tensor_traits<block_mxfp4, 4, 4, GGML_TYPE_Q8_0> mxfp4_4x4_q8_0;
      static const ggml::cpu::repack::tensor_traits<block_mxfp4, 8, 8, GGML_TYPE_Q8_0> mxfp4_8x8_q8_0;
  
@@ -3784,22 +3939,23 @@ index 662439880..729e53b8c 100644
 +    // instance for D4PS32 (8-row register-resident 4D D4+1/4 32-entry VQ + 16x4b scales)
 +#endif
 +#if defined(GGML_DT_X86_SIMD) || (defined(__ARM_NEON) && defined(__aarch64__))
-+    // instance for T25S (8-row 2D Circular Bitshift Trellis + 16x4b scales: x86 AVX-512/AVX2 + ARM64 NEON/Apple Silicon)
 +    // instance for H3S (8-row Universal Zero-LUT 3-bit Hadamard-256 + 8x4b scales: x86 AVX-512/AVX2 + ARM64 NEON/Apple Silicon)
 +    static const ggml::cpu::repack::tensor_traits<block_h3s, 1, 8, GGML_TYPE_DT9_ACT> h3s_8x1_dt9_act;
 +    // instance for H2S (8-row Universal Zero-LUT 2-bit Hadamard-256 + 8x4b scales: x86 AVX-512/AVX2 + ARM64 NEON/Apple Silicon)
 +    static const ggml::cpu::repack::tensor_traits<block_h2s, 1, 8, GGML_TYPE_DT9_ACT> h2s_8x1_dt9_act;
++#endif
++#if defined(GGML_DT_X86_SIMD)
 +    static const ggml::cpu::repack::tensor_traits<block_h3s_64, 1, 8, GGML_TYPE_H64_ACT> h3s64_8x1_h64_act;
 +#endif
 +
      // instance for Q8_0
      static const ggml::cpu::repack::tensor_traits<block_q8_0, 4, 4, GGML_TYPE_Q8_0> q8_0_4x4_q8_0;
      static const ggml::cpu::repack::tensor_traits<block_q8_0, 8, 4, GGML_TYPE_Q8_0> q8_0_4x8_q8_0;
-@@ -5115,6 +7702,44 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
+@@ -5115,6 +7858,44 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
                  return &mxfp4_4x4_q8_0;
              }
          }
-+#if defined(GGML_DT_X86_SIMD)
++#if defined(GGML_DT_X86_SIMD) || (defined(__ARM_NEON) && defined(__aarch64__))
 +    } else if (cur->type == GGML_TYPE_H3S) {
 +#if defined(GGML_DT_X86_SIMD)
 +        if (ggml_cpu_has_avx2()) {
@@ -3828,19 +3984,19 @@ index 662439880..729e53b8c 100644
 +            }
 +        }
 +#endif
-+    } else if (cur->type == GGML_TYPE_H3S_64) {
++#endif
 +#if defined(GGML_DT_X86_SIMD)
++    } else if (cur->type == GGML_TYPE_H3S_64) {
 +        if (ggml_cpu_has_avx2()) {
 +            if (cur->ne[1] % 8 == 0) {
 +                return &h3s64_8x1_h64_act;
 +            }
 +        }
 +#endif
-+#endif
      } else if (cur->type == GGML_TYPE_Q8_0) {
          if (ggml_cpu_has_neon() && ggml_cpu_has_matmul_int8()) {
              if (cur->ne[1] % 4 == 0) {
-@@ -5187,6 +7812,139 @@ static const char * ggml_backend_cpu_repack_buffer_type_get_name(ggml_backend_bu
+@@ -5187,6 +7968,144 @@ static const char * ggml_backend_cpu_repack_buffer_type_get_name(ggml_backend_bu
      GGML_UNUSED(buft);
  }
  
@@ -3863,6 +4019,7 @@ index 662439880..729e53b8c 100644
 +        return;
 +    }
 +
++#if defined(GGML_DT_X86_SIMD) || (defined(__ARM_NEON) && defined(__aarch64__))
 +    if (tensor->type == GGML_TYPE_H2S) {
 +        constexpr int nrows_interleaved = 8;
 +        const int64_t nrow    = ggml_nrows(tensor);
@@ -3939,6 +4096,8 @@ index 662439880..729e53b8c 100644
 +        return;
 +    }
 +
++#endif
++#if defined(GGML_DT_X86_SIMD)
 +    if (tensor->type == GGML_TYPE_H3S_64) {
 +        constexpr int nrows_interleaved = 8;
 +        const int64_t nrow    = ggml_nrows(tensor);
@@ -3975,12 +4134,14 @@ index 662439880..729e53b8c 100644
 +        }
 +        return;
 +    }
++#endif
++    std::memcpy(data, (const char *) tensor->data + offset, size);
 +}
 +
  static ggml_backend_buffer_t ggml_backend_cpu_repack_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
      ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
  
-@@ -5197,7 +7955,7 @@ static ggml_backend_buffer_t ggml_backend_cpu_repack_buffer_type_alloc_buffer(gg
+@@ -5197,7 +8116,7 @@ static ggml_backend_buffer_t ggml_backend_cpu_repack_buffer_type_alloc_buffer(gg
      buffer->buft              = buft;
      buffer->iface.init_tensor = ggml_backend_cpu_repack_buffer_init_tensor;
      buffer->iface.set_tensor  = ggml_backend_cpu_repack_buffer_set_tensor;
@@ -3989,7 +4150,7 @@ index 662439880..729e53b8c 100644
      buffer->iface.cpy_tensor  = nullptr;
      return buffer;
  }
-@@ -5220,6 +7978,9 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
+@@ -5220,6 +8139,9 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
              if (op->src[1]->buffer && !ggml_backend_buft_is_host(op->src[1]->buffer->buft)) {
                  return false;
              }
@@ -3999,7 +4160,7 @@ index 662439880..729e53b8c 100644
              if (op->src[1]->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32) {
                  return true;
              }
-@@ -5228,6 +7989,7 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
+@@ -5228,6 +8150,7 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
              //}
              // may be possible if Q8_0 packed...
          } else if (op->op == GGML_OP_MUL_MAT_ID
@@ -4007,7 +4168,7 @@ index 662439880..729e53b8c 100644
                  && op->src[0]->buffer
                  && (ggml_n_dims(op->src[0]) == 3)
                  && op->src[0]->buffer->buft == ggml_backend_cpu_repack_buffer_type()
-@@ -5236,12 +7998,15 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
+@@ -5236,12 +8159,15 @@ class extra_buffer_type : ggml::cpu::extra_buffer_type {
              if (op->src[1]->buffer && !ggml_backend_buft_is_host(op->src[1]->buffer->buft)) {
                  return false;
              }
@@ -4027,7 +4188,7 @@ index 662439880..729e53b8c 100644
          }
          return false;
      }
-@@ -5275,3 +8040,7 @@ ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void) {
+@@ -5275,3 +8201,7 @@ ggml_backend_buffer_type_t ggml_backend_cpu_repack_buffer_type(void) {
  
      return &ggml_backend_cpu_buffer_type_repack;
  }
@@ -5423,7 +5584,7 @@ index 3fb2bb3cc..1bf77d284 100644
          LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
      };
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index a45f51147..4298609d9 100644
+index a45f51147..d1761b9a3 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -20,11 +20,18 @@
@@ -5445,7 +5606,7 @@ index a45f51147..4298609d9 100644
  #include <string>
  #include <unordered_set>
  
-@@ -1919,12 +1926,611 @@ ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
+@@ -1919,12 +1926,707 @@ ggml_tensor * llm_graph_context::get_input_scale(const ggml_tensor * w) const {
      return s;
  }
  
@@ -5486,21 +5647,104 @@ index a45f51147..4298609d9 100644
 +    std::vector<float>   row_scale;  // [V_pad]: mean(|w_row|)
 +};
 +
++struct dt_lmhead_cache_key {
++    const void * data         = nullptr;
++    int64_t      ne0          = 0;
++    int64_t      ne1          = 0;
++    size_t       nb1          = 0;
++    ggml_type    type         = GGML_TYPE_F32;
++    uint64_t     content_hash = 0;
++
++    bool operator==(const dt_lmhead_cache_key & o) const {
++        return data == o.data && ne0 == o.ne0 && ne1 == o.ne1 &&
++               nb1 == o.nb1 && type == o.type && content_hash == o.content_hash;
++    }
++};
++
++struct dt_lmhead_cache_key_hash {
++    size_t operator()(const dt_lmhead_cache_key & k) const noexcept {
++        uint64_t h = 14695981039346656037ULL;
++        auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ULL; };
++        mix((uint64_t)(uintptr_t)k.data);
++        mix((uint64_t)k.ne0);
++        mix((uint64_t)k.ne1);
++        mix((uint64_t)k.nb1);
++        mix((uint64_t)k.type);
++        mix(k.content_hash);
++        return (size_t)h;
++    }
++};
++
++static inline dt_lmhead_cache_key dt_make_lmhead_cache_key(const struct ggml_tensor * w) {
++    dt_lmhead_cache_key k;
++    k.data = w->data;
++    k.ne0  = w->ne[0];
++    k.ne1  = w->ne[1];
++    k.nb1  = w->nb[1];
++    k.type = w->type;
++
++    uint64_t h = 14695981039346656037ULL;
++    auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ULL; };
++    mix(0x6c6d683162763133ULL);
++    mix((uint64_t)k.ne0);
++    mix((uint64_t)k.ne1);
++    mix((uint64_t)k.nb1);
++    mix((uint64_t)k.type);
++    if (w->data != nullptr && w->ne[1] > 0 && w->nb[1] > 0) {
++        const uint8_t * p = (const uint8_t *)w->data;
++        const size_t total_bytes = (size_t)w->ne[1] * w->nb[1];
++        mix((uint64_t)total_bytes);
++        const size_t n_words = total_bytes / 8;
++        if (total_bytes <= 16384) {
++            for (size_t i = 0; i < n_words; ++i) {
++                uint64_t v = 0;
++                std::memcpy(&v, p + i * 8, 8);
++                mix(v);
++            }
++            for (size_t i = n_words * 8; i < total_bytes; ++i) {
++                mix((uint64_t)p[i]);
++            }
++        } else {
++            // Fast content fingerprint: first 64B, last 64B, and 256 strided 8B words (< 2 us)
++            for (size_t i = 0; i < 8; ++i) {
++                uint64_t v = 0;
++                std::memcpy(&v, p + i * 8, 8);
++                mix(v);
++            }
++            constexpr size_t n_samples = 256;
++            for (size_t s = 0; s < n_samples; ++s) {
++                const size_t idx = (s * (n_words - 1)) / (n_samples - 1);
++                uint64_t v = 0;
++                std::memcpy(&v, p + idx * 8, 8);
++                mix(v);
++            }
++            for (size_t i = 0; i < 8; ++i) {
++                uint64_t v = 0;
++                std::memcpy(&v, p + total_bytes - 64 + i * 8, 8);
++                mix(v);
++            }
++        }
++    }
++    k.content_hash = h;
++    return k;
++}
++
 +static std::mutex g_lmhead_1b_mu;
-+static std::unordered_map<const void *, std::unique_ptr<dt_lmhead_1b_cache>> g_lmhead_1b_map;
++static std::unordered_map<dt_lmhead_cache_key, std::unique_ptr<dt_lmhead_1b_cache>, dt_lmhead_cache_key_hash> g_lmhead_1b_map;
 +
 +static const dt_lmhead_1b_cache * dt_get_or_build_lmhead_1b(const struct ggml_tensor * w) {
-+    // Fast lock-free check for single-model steady state
-+    static thread_local const void * tl_key = nullptr;
++    const dt_lmhead_cache_key key = dt_make_lmhead_cache_key(w);
++    // Fast lock-free check for single-model steady state (validated by content hash + dims/type)
++    static thread_local dt_lmhead_cache_key tl_key;
 +    static thread_local const dt_lmhead_1b_cache * tl_ptr = nullptr;
-+    if (tl_key == w->data && tl_ptr != nullptr) {
++    if (tl_ptr != nullptr && tl_key == key) {
 +        return tl_ptr;
 +    }
 +
 +    std::lock_guard<std::mutex> lk(g_lmhead_1b_mu);
-+    auto it = g_lmhead_1b_map.find(w->data);
++    auto it = g_lmhead_1b_map.find(key);
 +    if (it != g_lmhead_1b_map.end()) {
-+        tl_key = w->data;
++        tl_key = key;
 +        tl_ptr = it->second.get();
 +        return tl_ptr;
 +    }
@@ -5558,9 +5802,17 @@ index a45f51147..4298609d9 100644
 +    fprintf(stderr, "[DT-v10.1 lm_head] Built 1-bit sign sketch for %s [%lld x %lld] (%zu MiB, topk=%d)\n",
 +            w->name, (long long)V, (long long)D, mb, dt_get_lmhead_screen_cfg().topk);
 +
++    // Evict any stale sketch previously bound to the exact same w->data address (e.g. after model reload)
++    for (auto eit = g_lmhead_1b_map.begin(); eit != g_lmhead_1b_map.end(); ) {
++        if (eit->first.data == key.data) {
++            eit = g_lmhead_1b_map.erase(eit);
++        } else {
++            ++eit;
++        }
++    }
 +    const dt_lmhead_1b_cache * ptr = entry.get();
-+    g_lmhead_1b_map[w->data] = std::move(entry);
-+    tl_key = w->data;
++    g_lmhead_1b_map.emplace(key, std::move(entry));
++    tl_key = key;
 +    tl_ptr = ptr;
 +    return ptr;
 +}
@@ -5587,7 +5839,7 @@ index a45f51147..4298609d9 100644
 +};
 +static dt_lmhead_prof_t g_dt_lmhead_prof;
 +}
-+static void dt_lmhead_screen_op(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
++void dt_lmhead_screen_op(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
 +    (void)userdata;
 +    const auto _prof_t0 = (g_dt_lmhead_prof.on && ith == 0) ? ggml_time_us() : 0;
 +    const struct ggml_tensor * w = dst->src[0];
@@ -5597,6 +5849,7 @@ index a45f51147..4298609d9 100644
 +    const int64_t D = cache->D;
 +    const int64_t V = cache->V;
 +    const int64_t M = x->ne[1];
++    GGML_ASSERT(M <= 16);
 +    const int64_t n_grp_tot = cache->V_pad / 32;
 +    const int64_t g0 = (n_grp_tot * ith) / nth;
 +    const int64_t g1 = (n_grp_tot * (ith + 1)) / nth;
@@ -5632,16 +5885,17 @@ index a45f51147..4298609d9 100644
 +            const float * xb = xp + b * blk_d;
 +            float amax = 0.0f;
 +            for (int i = 0; i < blk_d; ++i) {
++                if (!std::isfinite(xb[i])) continue;
 +                float a = std::fabs(xb[i]);
 +                if (a > amax) amax = a;
 +            }
-+            const float sx = amax > 1e-12f ? amax / 31.0f : 0.0f;
++            const float sx = (std::isfinite(amax) && amax > 1e-12f) ? amax / 31.0f : 0.0f;
 +            const float isx = sx > 0.0f ? 1.0f / sx : 0.0f;
 +            sx_m[(size_t)b] = sx;
 +
 +            int8_t xq[128];
 +            for (int i = 0; i < blk_d; ++i) {
-+                int q = (sx > 0.0f) ? (int)std::lrintf(xb[i] * isx) : 0;
++                int q = (sx > 0.0f && std::isfinite(xb[i])) ? (int)std::lrintf(xb[i] * isx) : 0;
 +                xq[i] = (int8_t)(q < -31 ? -31 : (q > 31 ? 31 : q));
 +            }
 +            for (int k = 0; k < luts_per_blk; ++k) {
@@ -5776,7 +6030,10 @@ index a45f51147..4298609d9 100644
 +        auto * scores_m  = loc_scores.data() + (size_t)m * (size_t)n_loc_rows;
 +
 +        std::nth_element(scores_m, scores_m + K_loc, scores_m + n_loc_rows,
-+                         [](const auto & a, const auto & b) { return a.first > b.first; });
++                         [](const auto & a, const auto & b) {
++                             return std::isnan(a.first) ? false
++                                  : (std::isnan(b.first) ? true : a.first > b.first);
++                         });
 +
 +        // Fill non-selected logits with -1e9f (safe for softmax / top-k / top-p)
 +        for (int64_t r = r0; r < r1; ++r) y_out[r] = -1e9f;
@@ -5843,7 +6100,7 @@ index a45f51147..4298609d9 100644
 +    return mode;
 +}
 +
-+static void dt_moe_reglu_up_op(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
++void dt_moe_reglu_up_op(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
 +    (void)userdata;
 +    const struct ggml_tensor * gate = dst->src[0]; // [n_ff, n_eu, n_tok] F32
 +    const struct ggml_tensor * cur  = dst->src[1]; // [n_embd, 1 or n_eu, n_tok] F32
@@ -6058,7 +6315,7 @@ index a45f51147..4298609d9 100644
  
      if (w->type == GGML_TYPE_NVFP4) {
          ggml_prec_set_acc(res, GGML_PREC_BF16);
-@@ -2211,6 +2817,7 @@ llm_graph_qkv llm_graph_context::build_qkv(
+@@ -2211,6 +2913,7 @@ llm_graph_qkv llm_graph_context::build_qkv(
  }
  
  
@@ -6066,7 +6323,7 @@ index a45f51147..4298609d9 100644
  ggml_tensor * llm_graph_context::build_ffn(
           ggml_tensor * cur,
           ggml_tensor * up,
-@@ -2387,6 +2994,15 @@ ggml_tensor * llm_graph_context::build_ffn(
+@@ -2387,6 +3090,15 @@ ggml_tensor * llm_graph_context::build_ffn(
      return cur;
  }
  
@@ -6082,7 +6339,7 @@ index a45f51147..4298609d9 100644
  ggml_tensor * llm_graph_context::build_moe_ffn(
           ggml_tensor * cur,
           ggml_tensor * gate_inp,
-@@ -2597,6 +3213,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2597,6 +3309,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
          cb(weights, "ffn_moe_weights_scaled", il);
      }
  
@@ -6090,7 +6347,7 @@ index a45f51147..4298609d9 100644
      //call early so that topk-moe can be used
      ggml_build_forward_expand(gf, weights);
  
-@@ -2651,30 +3268,52 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+@@ -2651,30 +3364,52 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
              up  = ggml_view_3d(ctx0, gate_up, n_ff, gate_up->ne[1], gate_up->ne[2], gate_up->nb[1], gate_up->nb[2], n_ff * gate_up->nb[0]);
              cb(up, "ffn_moe_up", il);
          } else {
@@ -6178,7 +6435,7 @@ index 5f158b6af..c8fc1f081 100644
          auto advise = [&](size_t beg, size_t end, int advice, const char * name) {
              const size_t page_size = sysconf(_SC_PAGESIZE);
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
-index a59c0ce7d..9ece552eb 100644
+index a59c0ce7d..99f7906b3 100644
 --- a/src/llama-model-loader.cpp
 +++ b/src/llama-model-loader.cpp
 @@ -61,6 +61,9 @@ const char * llama_ftype_name(llama_ftype ftype) {
@@ -6191,11 +6448,12 @@ index a59c0ce7d..9ece552eb 100644
          case LLAMA_FTYPE_MOSTLY_IQ2_XXS:   name = LLAMA_FTYPE_PREFIX "IQ2_XXS - 2.0625 bpw"; break;
          case LLAMA_FTYPE_MOSTLY_IQ2_XS:    name = LLAMA_FTYPE_PREFIX "IQ2_XS - 2.3125 bpw"; break;
          case LLAMA_FTYPE_MOSTLY_IQ2_S:     name = LLAMA_FTYPE_PREFIX "IQ2_S - 2.5 bpw"; break;
-@@ -858,6 +861,8 @@ llama_model_loader::llama_model_loader(
+@@ -858,6 +861,9 @@ llama_model_loader::llama_model_loader(
              case GGML_TYPE_TQ1_0:   ftype = LLAMA_FTYPE_MOSTLY_TQ1_0;   break;
              case GGML_TYPE_TQ2_0:   ftype = LLAMA_FTYPE_MOSTLY_TQ2_0;   break;
              case GGML_TYPE_PTQ1_0:  ftype = LLAMA_FTYPE_MOSTLY_PTQ1_0;  break;
 +            case GGML_TYPE_H3S:     ftype = LLAMA_FTYPE_MOSTLY_H3S;     break;
++            case GGML_TYPE_H3S_64:  ftype = LLAMA_FTYPE_MOSTLY_H3S;     break;
 +            case GGML_TYPE_H2S:     ftype = LLAMA_FTYPE_MOSTLY_H2S;     break;
              case GGML_TYPE_IQ2_XXS: ftype = LLAMA_FTYPE_MOSTLY_IQ2_XXS; break;
              case GGML_TYPE_IQ2_XS:  ftype = LLAMA_FTYPE_MOSTLY_IQ2_XS;  break;
