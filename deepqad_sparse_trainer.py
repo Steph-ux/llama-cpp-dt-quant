@@ -1,48 +1,24 @@
 #!/usr/bin/env python3
 """
-deepqad_sparse_trainer.py — Release v9.0 (DarkMoon / llama-cpp-dt-quant)
-=======================================================================
-Quantization-Aware Distillation (QAD) + SwiGLU Gate Sparsity Trainer for
-native GGML_TYPE_H2S (2.1875 bpw) and GGML_TYPE_H3S (3.1875 bpw) with
-LLAMA_FFN_SPARSE Zero-Read Skipping.
+DarkMoon v11.2 — DeepQAD + SwiGLU Sparsity Trainer (PyTorch)
 
-Combines three synergistic objectives on any HuggingFace SwiGLU causal LM
-(e.g., Qwen3.5-9B, Qwen2.5, Llama-3, Mistral):
-  1. Hardware-Exact Hadamard-256 + Symmetric STE Fake-Quantization:
-       - Random sign flip (deterministic per-index PRNG matching dt9_sign_at)
-       - Orthogonal FWHT-256 along the input dimension (K)
-       - Group-256 scale + 8x32 sub-block 4-bit scales
-       - Symmetric mid-riser grid:
+Jointly trains a student LLM with:
+  1. Hadamard-256 Quantization-Aware Distillation (QAD) for H2S (2-bit) / H3S (3-bit):
+       - Exact bit-for-bit match to `DT9_SIGN_MASK[4]` and `dt9_fwht_256_scalar` in
+         `ggml/src/ggml-dt9.h` and `quantize_row_h2s_ref` / `quantize_row_h3s_ref`
+         in `ggml/src/ggml-quants.c`:
+           * Randomized Hadamard-256 sign flip via DT9_SIGN_MASK[4] (i >> 6, i & 63)
+           * Orthonormal FWHT-256 (scale 1/16)
+           * 8x32 sub-block scales in {1..16}, FP16-rounded d_blk, LS d_opt refit
+             clamped to [0.5 * d_blk, 1.5 * d_blk]
            * H2S (2-bit): {-3, -1, +1, +3}
            * H3S (3-bit): {-7, -5, -3, -1, +1, +3, +5, +7}
        - Straight-Through Estimator (STE) gradients flow cleanly to FP32/BF16 weights.
-  2. SwiGLU Gate Sparsity Loss (for LLAMA_FFN_SPARSE Zero-Read Skipping):
-       - Hooks every MLP `gate_proj` + `act_fn` (SiLU) output.
-       - Applies soft-threshold L1 penalty + Top-K sparsity target (default: 75% zeros)
-         so that at inference time, `LLAMA_FFN_SPARSE=0.75` skips 75% of W_up and W_down
-         RAM reads with near-zero perplexity loss.
-  3. Reverse/Forward KL Divergence Distillation from FP16/BF16 Teacher:
-       - Preserves reasoning, code, and long-tail token distributions much better
-         than standard cross-entropy SFT at 2-bit / 3-bit precision.
-
-Usage:
-  python3 deepqad_sparse_trainer.py \
-      --model Qwen/Qwen3.5-9B \
-      --dataset wikitext \
-      --dataset-config wikitext-2-raw-v1 \
-      --bits 2 \
-      --target-sparsity 0.75 \
-      --steps 500 \
-      --lr 2e-5 \
-      --output ./darkmoon_h2s_sparse_9b
-
-After training, convert to GGUF (`convert_hf_to_gguf.py`) and quantize natively:
-  ./build/bin/llama-quantize --imatrix imatrix.gguf model-f16.gguf model-H2S.gguf H2S
-  LLAMA_FFN_SPARSE=0.75 ./build/bin/llama-cli -m model-H2S.gguf -p "..."
+  2. SwiGLU Gate Sparsity Loss (compatible with gradient_checkpointing use_reentrant=False).
+  3. Per-token Forward KL Divergence Distillation from FP16/BF16 Teacher.
 """
 
 import argparse
-import math
 import os
 import time
 from typing import Dict, List, Optional, Tuple
@@ -53,30 +29,36 @@ import torch.nn.functional as F
 
 
 # ---------------------------------------------------------------------------
-# 1. Exact Hardware-Matched Hadamard-256 Sign Flip & FWHT
+# 1. Exact Hardware-Matched Hadamard-256 Sign Flip & FWHT (ggml-dt9.h)
 # ---------------------------------------------------------------------------
 
-def dt9_sign_vector_256(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+# Exact SplitMix64-derived 256-bit sign mask from ggml/src/ggml-dt9.h:
+DT9_SIGN_MASK: Tuple[int, int, int, int] = (
+    0x9E3779B97F4A7C15,
+    0xBF58476D1CE4E5B9,
+    0x94D049BB133111EB,
+    0xD6E8FEB86659FD93,
+)
+
+
+def dt9_sign_vector_256(device: torch.device, dtype: torch.dtype = torch.float32) -> torch.Tensor:
     """
-    Matches `dt9_sign_at(int i)` in ggml/src/ggml-dt9.h bit-for-bit:
-      uint32_t x = (uint32_t)(i + 1) * 0x9E3779B1u;
-      x ^= x >> 16; x *= 0x85EBCA6Bu; x ^= x >> 13;
-      return (x & 1u) ? -1.0f : 1.0f;
+    Bit-exact match to `dt9_apply_signs_256_scalar` in ggml/src/ggml-dt9.h:
+      for i in 0..255:
+        bit = (DT9_SIGN_MASK[i >> 6] >> (i & 63)) & 1
+        sign[i] = -1.0 if bit else +1.0
     """
-    signs = []
-    for i in range(256):
-        x = ((i + 1) * 0x9E3779B1) & 0xFFFFFFFF
-        x ^= (x >> 16)
-        x = (x * 0x85EBCA6B) & 0xFFFFFFFF
-        x ^= (x >> 13)
-        signs.append(-1.0 if (x & 1) else 1.0)
+    signs = [
+        -1.0 if ((DT9_SIGN_MASK[i >> 6] >> (i & 63)) & 1) else 1.0
+        for i in range(256)
+    ]
     return torch.tensor(signs, device=device, dtype=dtype)
 
 
 def fwht_256(x: torch.Tensor) -> torch.Tensor:
     """
     Orthonormal Fast Walsh-Hadamard Transform on the last dimension (size 256).
-    x: [..., 256] -> returns H_256 @ x / sqrt(256)
+    x: [..., 256] -> returns H_256 @ x / 16.0 (exact match to dt9_fwht_256_scalar).
     """
     orig_shape = x.shape
     h = x.reshape(-1, 256)
@@ -87,18 +69,22 @@ def fwht_256(x: torch.Tensor) -> torch.Tensor:
         b = h[:, :, 1, :]
         h = torch.cat([a + b, a - b], dim=2)
         step *= 2
-    h = h.reshape(orig_shape) * (1.0 / 16.0)  # 1 / sqrt(256) = 1/16
+    h = h.reshape(orig_shape) * 0.0625  # 1 / sqrt(256) = 1/16
     return h
 
 
 # ---------------------------------------------------------------------------
-# 2. H2S (2-bit) & H3S (3-bit) STE Fake Quantizer
+# 2. H2S (2-bit) & H3S (3-bit) STE Fake Quantizer (aligned with ggml-quants.c)
 # ---------------------------------------------------------------------------
 
 class HadamardSymmetricFakeQuant(nn.Module):
     """
-    Differentiable STE fake quantizer matching GGML_TYPE_H2S (bits=2)
-    and GGML_TYPE_H3S (bits=3).
+    Differentiable STE fake quantizer aligned with GGML_TYPE_H2S (bits=2)
+    and GGML_TYPE_H3S (bits=3) in ggml/src/ggml-quants.c:
+      - DT9_SIGN_MASK[4] + orthonormal FWHT-256
+      - 8x32 sub-block scales in {1..16} (stored as 4-bit q_sc in {0..15}, mult = q_sc + 1)
+      - FP16 rounding on d_blk = fp16(max_sc / 16.0)
+      - LS refit d_opt with guardrail [0.5 * d_blk, 1.5 * d_blk] + FP16 packing
     """
 
     def __init__(self, bits: int = 2, enabled: bool = True):
@@ -110,6 +96,10 @@ class HadamardSymmetricFakeQuant(nn.Module):
         self.q_levels = 4 if bits == 2 else 8      # {0..3} or {0..7}
         self.q_offset = 3.0 if bits == 2 else 7.0  # 2*q - offset -> {-3,-1,+1,+3} or {-7..+7}
         self.register_buffer("signs256", dt9_sign_vector_256(torch.device("cpu"), torch.float32))
+
+    @staticmethod
+    def _round_fp16(x: torch.Tensor) -> torch.Tensor:
+        return x.to(torch.float16).to(torch.float32)
 
     def forward(self, w: torch.Tensor) -> torch.Tensor:
         if not self.enabled or (w.shape[-1] % 256 != 0):
@@ -126,22 +116,47 @@ class HadamardSymmetricFakeQuant(nn.Module):
         # 1. Forward randomized Hadamard-256 transform
         hw = fwht_256(wf * signs)
 
-        # 2. Sub-block (8 x 32) scale + 4-bit quantized sub-scales matching block_h2s/block_h3s
+        # 2. Sub-block (8 x 32) scale + 4-bit quantized sub-scales in {1..16}
         hw_sub = hw.view(out_features, n_blocks, 8, 32)
-        sub_max = hw_sub.abs().amax(dim=-1) / self.q_offset  # [O, B, 8]
-        d_super = sub_max.amax(dim=-1, keepdim=True).clamp(min=1e-8) / 15.0  # [O, B, 1]
-        sc4 = torch.clamp(torch.round(sub_max / d_super), 1.0, 15.0)
-        sub_scale = (d_super * sc4).unsqueeze(-1)  # [O, B, 8, 1]
+        sub_sc = hw_sub.abs().amax(dim=-1) / self.q_offset  # [O, B, 8]
+        max_sc = sub_sc.amax(dim=-1, keepdim=True)          # [O, B, 1]
+        active_blk = max_sc > 1e-12
+
+        # C++: d_init = max_sc / 16.0f; d_blk = GGML_FP16_TO_FP32(GGML_FP32_TO_FP16(d_init));
+        d_init = max_sc / 16.0
+        d_blk = self._round_fp16(d_init)
+        active_blk = active_blk & (d_blk > 1e-12)
+        d_blk_safe = torch.where(active_blk, d_blk, torch.ones_like(d_blk))
+
+        # C++: qi = clamp(round(sc_f[c] / d_blk) - 1, 0, 15); mult = qi + 1 in {1..16}
+        mult = torch.clamp(torch.round(sub_sc / d_blk_safe), 1.0, 16.0)  # [O, B, 8]
+        sub_scale = (d_blk_safe * mult).unsqueeze(-1)                    # [O, B, 8, 1]
 
         # 3. Symmetric odd-integer grid quantization: q in {0..q_levels-1} -> (2*q - q_offset)
         q_float = (hw_sub / sub_scale + self.q_offset) * 0.5
         q_int = torch.clamp(torch.round(q_float), 0.0, float(self.q_levels - 1))
-        hw_q = ((2.0 * q_int - self.q_offset) * sub_scale).view(out_features, n_blocks, 256)
+        u = mult.unsqueeze(-1) * (2.0 * q_int - self.q_offset)           # [O, B, 8, 32]
 
-        # 4. Inverse Hadamard-256 + sign flip (self-inverse orthogonal transform)
+        # 4. Global block LS refit with C++ guardrail [0.5 * d_blk, 1.5 * d_blk]
+        num = (hw_sub * u).sum(dim=(-2, -1), keepdim=True).squeeze(-1)   # [O, B, 1]
+        den = (u * u).sum(dim=(-2, -1), keepdim=True).squeeze(-1)        # [O, B, 1]
+        cand = num / den.clamp(min=1e-18)
+        use_cand = (
+            active_blk
+            & (den > 1e-18)
+            & (num > 0.0)
+            & (cand >= 0.5 * d_blk_safe)
+            & (cand <= 1.5 * d_blk_safe)
+        )
+        d_opt = torch.where(use_cand, cand, d_blk_safe)
+        d_opt = torch.where(active_blk, self._round_fp16(d_opt), torch.zeros_like(d_opt))
+
+        hw_q = (d_opt.unsqueeze(-1) * u).view(out_features, n_blocks, 256)
+
+        # 5. Inverse Hadamard-256 + sign flip (self-inverse orthogonal transform)
         w_q = (fwht_256(hw_q) * signs).view(out_features, in_features)
 
-        # 5. Straight-Through Estimator (STE)
+        # 6. Straight-Through Estimator (STE)
         w_ste = wf.view(out_features, in_features) + (w_q - wf.view(out_features, in_features)).detach()
         return w_ste.to(orig_dtype)
 
@@ -186,20 +201,28 @@ def unwrap_qad_linear_layers(model: nn.Module) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 3. SwiGLU Gate Sparsity Hook & Loss (for LLAMA_FFN_SPARSE Zero-Read)
+# 3. SwiGLU Gate Sparsity Hook & Loss (gradient_checkpointing safe)
 # ---------------------------------------------------------------------------
 
 class SwiGLUSparsityTracker:
     """
     Attaches forward hooks to every MLP `gate_proj` to collect post-SiLU
     gate activations, compute L1/Top-K sparsity loss, and monitor real
-    activation sparsity for LLAMA_FFN_SPARSE Zero-Read Skipping.
+    activation sparsity.
+
+    Safe with `gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})`:
+    all autograd-tracked ops run identically during forward and backward recomputation
+    so PyTorch's saved-tensor count check always matches, while `self.recording` prevents
+    recomputation from appending duplicate losses/stats.
     """
 
     def __init__(self, target_sparsity: float = 0.75):
         self.target_sparsity = target_sparsity
-        self.gate_activations: List[torch.Tensor] = []
+        self.layer_losses: List[torch.Tensor] = []
+        self.zero_ratios: List[float] = []
+        self.energy_kept_list: List[float] = []
         self.handles: List[torch.utils.hooks.RemovableHandle] = []
+        self.recording: bool = False
 
     def attach(self, model: nn.Module) -> int:
         count = 0
@@ -210,71 +233,94 @@ class SwiGLUSparsityTracker:
                 count += 1
         return count
 
+    def start_recording(self) -> None:
+        self.layer_losses.clear()
+        self.zero_ratios.clear()
+        self.energy_kept_list.clear()
+        self.recording = True
+
+    def stop_recording(self) -> None:
+        self.recording = False
+
     def _hook_fn(self, _module: nn.Module, _inp, out: torch.Tensor) -> None:
-        # Compute SiLU(gate_proj(x)) directly to match llama.cpp SwiGLU gate
-        self.gate_activations.append(F.silu(out))
+        # Run autograd-tracked ops unconditionally so checkpoint recomputation
+        # (use_reentrant=False) saves the exact same number of tensors as forward.
+        g = F.silu(out)
+        abs_g = g.float().abs()
+        flat = abs_g.reshape(-1, abs_g.shape[-1])
+        k_drop = max(1, int(flat.shape[-1] * self.target_sparsity))
+        vals, _ = torch.sort(flat, dim=-1)
+        layer_loss = vals[:, :k_drop].mean()
+
+        if not self.recording:
+            return
+
+        self.layer_losses.append(layer_loss)
+        with torch.no_grad():
+            top_k = vals[:, k_drop:]
+            total_e = (flat * flat).sum(dim=-1).clamp(min=1e-12)
+            kept_e = (top_k * top_k).sum(dim=-1)
+            self.energy_kept_list.append((kept_e / total_e).mean().item())
+            near_zero = (flat < (0.01 * vals[:, -1:])).float().mean().item()
+            self.zero_ratios.append(near_zero)
 
     def compute_loss_and_stats(self) -> Tuple[torch.Tensor, Dict[str, float]]:
-        if not self.gate_activations:
+        self.recording = False
+        if not self.layer_losses:
             zero = torch.tensor(0.0)
             return zero, {"sparsity_ratio": 0.0, "energy_kept": 1.0}
 
-        total_loss = 0.0
-        zero_ratios = []
-        energy_kept_list = []
-
-        for g in self.gate_activations:
-            abs_g = g.abs()
-            # Threshold at target_sparsity quantile per token
-            flat = abs_g.reshape(-1, abs_g.shape[-1])
-            k_drop = max(1, int(flat.shape[-1] * self.target_sparsity))
-            # Soft L1 pressure specifically on the bottom-k_drop neurons so top-(1-s) stay intact
-            vals, _ = torch.sort(flat, dim=-1)
-            bottom_k = vals[:, :k_drop]
-            top_k = vals[:, k_drop:]
-
-            # Push bottom-k towards 0 while preserving top-k magnitude
-            total_loss = total_loss + bottom_k.mean()
-
-            with torch.no_grad():
-                thr = vals[:, k_drop - 1 : k_drop]
-                # Measure how much energy is in the kept top-(1-s) neurons
-                total_e = (flat * flat).sum(dim=-1).clamp(min=1e-12)
-                kept_e = (top_k * top_k).sum(dim=-1)
-                energy_kept_list.append((kept_e / total_e).mean().item())
-                # Effective near-zero fraction (< 1% of token max)
-                near_zero = (flat < (0.01 * vals[:, -1:])).float().mean().item()
-                zero_ratios.append(near_zero)
-
-        loss = total_loss / len(self.gate_activations)
+        dev = self.layer_losses[0].device
+        loss = torch.stack([l.to(dev) for l in self.layer_losses]).mean()
         stats = {
-            "sparsity_ratio": sum(zero_ratios) / len(zero_ratios),
-            "energy_kept": sum(energy_kept_list) / len(energy_kept_list),
+            "sparsity_ratio": sum(self.zero_ratios) / max(1, len(self.zero_ratios)),
+            "energy_kept": sum(self.energy_kept_list) / max(1, len(self.energy_kept_list)),
         }
-        self.gate_activations.clear()
+        self.layer_losses.clear()
+        self.zero_ratios.clear()
+        self.energy_kept_list.clear()
         return loss, stats
 
     def clear(self) -> None:
-        self.gate_activations.clear()
+        self.layer_losses.clear()
+        self.zero_ratios.clear()
+        self.energy_kept_list.clear()
 
     def remove(self) -> None:
+        self.recording = False
         for h in self.handles:
             h.remove()
         self.handles.clear()
 
 
 # ---------------------------------------------------------------------------
-# 4. KL Divergence Distillation Loss
+# 4. KL Divergence Distillation Loss (per-token mean, no T-scaling bug)
 # ---------------------------------------------------------------------------
 
 def kl_distillation_loss(
     student_logits: torch.Tensor,
     teacher_logits: torch.Tensor,
     temperature: float = 1.0,
+    mask: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Forward KL(teacher || student) in FP32 over vocabulary dimension."""
-    s_log_probs = F.log_softmax(student_logits.float() / temperature, dim=-1)
-    t_probs = F.softmax(teacher_logits.float() / temperature, dim=-1)
+    """
+    Forward KL(teacher || student) in FP32 averaged PER TOKEN over vocabulary dimension.
+    Flattens [B, T, V] -> [N_active, V] before F.kl_div(..., reduction="batchmean") so
+    the scale does not inflate by sequence length T (e.g. ~512x).
+    """
+    vocab_size = student_logits.shape[-1]
+    s_flat = student_logits.reshape(-1, vocab_size)
+    t_flat = teacher_logits.reshape(-1, vocab_size)
+    if mask is not None:
+        m = mask.reshape(-1).bool()
+        if m.any():
+            s_flat = s_flat[m]
+            t_flat = t_flat[m]
+        else:
+            return torch.zeros((), device=student_logits.device, dtype=torch.float32)
+
+    s_log_probs = F.log_softmax(s_flat.float() / temperature, dim=-1)
+    t_probs = F.softmax(t_flat.float() / temperature, dim=-1)
     kl = F.kl_div(s_log_probs, t_probs, reduction="batchmean") * (temperature * temperature)
     return kl
 
@@ -283,9 +329,9 @@ def kl_distillation_loss(
 # 5. Main Training Loop
 # ---------------------------------------------------------------------------
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(
-        description="DarkMoon v9.0 DeepQAD + SwiGLU Zero-Read Sparsity Trainer for H2S/H3S"
+        description="DarkMoon v11.2 DeepQAD + SwiGLU Sparsity Trainer for H2S/H3S"
     )
     p.add_argument("--model", type=str, required=True, help="Student HF model name or local path")
     p.add_argument("--teacher", type=str, default=None, help="Teacher HF model (defaults to --model)")
@@ -305,8 +351,13 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--warmup-steps", type=int, default=30, help="Linear warmup steps")
     p.add_argument("--log-every", type=int, default=10, help="Log interval in optimizer steps")
     p.add_argument("--output", type=str, default="./darkmoon_h2s_sparse_out", help="Output directory")
-    p.add_argument("--bf16", action="store_true", default=True, help="Use bfloat16 mixed precision")
-    return p.parse_args()
+    p.add_argument(
+        "--bf16",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Use bfloat16 mixed precision (pass --no-bf16 to disable)",
+    )
+    return p.parse_args(argv)
 
 
 def main() -> None:
@@ -317,9 +368,10 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     dtype = torch.bfloat16 if (args.bf16 and torch.cuda.is_available()) else torch.float32
     teacher_name = args.teacher or args.model
+    fmt_label = "H2S (2-bit)" if args.bits == 2 else "H3S (3-bit)"
 
-    print(f"[DeepQAD v9.0] Student: {args.model} | Teacher: {teacher_name}")
-    print(f"[DeepQAD v9.0] Format: {'H2S (2-bit)' if args.bits == 2 else 'H3S (3-bit)'} | "
+    print(f"[DeepQAD v11.2] Student: {args.model} | Teacher: {teacher_name}")
+    print(f"[DeepQAD v11.2] Format: {fmt_label} | "
           f"Target SwiGLU Sparsity: {args.target_sparsity*100:.1f}% | Device: {device} ({dtype})")
 
     tokenizer = AutoTokenizer.from_pretrained(args.model, use_fast=True)
@@ -331,14 +383,14 @@ def main() -> None:
     )
     student.config.use_cache = False
     if hasattr(student, "gradient_checkpointing_enable"):
-        student.gradient_checkpointing_enable()
+        student.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
 
     n_wrapped = wrap_linear_layers_for_qad(student, bits=args.bits)
-    print(f"[DeepQAD v9.0] Wrapped {n_wrapped} linear layers with Hadamard-256 {args.bits}-bit STE fake-quant.")
+    print(f"[DeepQAD v11.2] Wrapped {n_wrapped} linear layers with Hadamard-256 {args.bits}-bit STE fake-quant.")
 
     sparsity_tracker = SwiGLUSparsityTracker(target_sparsity=args.target_sparsity)
     n_gates = sparsity_tracker.attach(student)
-    print(f"[DeepQAD v9.0] Attached SwiGLU Zero-Read sparsity hooks to {n_gates} gate_proj layers.")
+    print(f"[DeepQAD v11.2] Attached SwiGLU sparsity hooks to {n_gates} gate_proj layers.")
 
     teacher = AutoModelForCausalLM.from_pretrained(
         teacher_name, torch_dtype=dtype, device_map="auto" if torch.cuda.is_available() else None
@@ -347,7 +399,6 @@ def main() -> None:
     for p in teacher.parameters():
         p.requires_grad_(False)
 
-    # Load and pack token stream
     ds = load_dataset(args.dataset, args.dataset_config, split=args.split)
     text_col = "text" if "text" in ds.column_names else ds.column_names[0]
     token_buf: List[int] = []
@@ -362,7 +413,7 @@ def main() -> None:
     total_chunks = (len(token_buf) - 1) // args.seq_len
     if total_chunks < 1:
         raise RuntimeError("Dataset too small for requested --seq-len.")
-    print(f"[DeepQAD v9.0] Prepared {total_chunks} packed sequences of length {args.seq_len}.")
+    print(f"[DeepQAD v11.2] Prepared {total_chunks} packed sequences of length {args.seq_len}.")
 
     optimizer = torch.optim.AdamW(student.parameters(), lr=args.lr, weight_decay=0.01)
     scheduler = get_cosine_schedule_with_warmup(optimizer, args.warmup_steps, args.steps)
@@ -391,7 +442,7 @@ def main() -> None:
                 t_out = teacher(input_ids=input_ids)
                 t_logits = t_out.logits
 
-            sparsity_tracker.clear()
+            sparsity_tracker.start_recording()
             s_out = student(input_ids=input_ids, labels=input_ids)
             s_logits = s_out.logits
 
@@ -425,11 +476,7 @@ def main() -> None:
     os.makedirs(args.output, exist_ok=True)
     student.save_pretrained(args.output, safe_serialization=True)
     tokenizer.save_pretrained(args.output)
-    print(f"[DeepQAD v9.0] Saved QAD+Sparse checkpoint to {args.output}")
-    print(
-        f"[DeepQAD v9.0] Next: convert_hf_to_gguf.py -> llama-quantize --imatrix ... "
-        f"{'H2S' if args.bits == 2 else 'H3S'} -> run with LLAMA_FFN_SPARSE={args.target_sparsity}"
-    )
+    print(f"[DeepQAD v11.2] Saved QAD+Sparse checkpoint to {args.output}")
 
 
 if __name__ == "__main__":
